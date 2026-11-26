@@ -1,0 +1,56 @@
+<?php
+
+namespace App\Filament\Resources\InventoryDocuments\Pages;
+
+use App\Filament\Resources\InventoryDocuments\InventoryDocumentResource;
+use App\Filament\Resources\WorkflowForm;
+use App\Models\InventoryDocument;
+use App\Services\InventoryWorkflow;
+use Filament\Notifications\Notification;
+use Filament\Resources\Pages\CreateRecord;
+
+class CreateInventoryDocument extends CreateRecord
+{
+    protected static string $resource = InventoryDocumentResource::class;
+
+    public function mount(): void
+    {
+        parent::mount();
+
+        $orderId = request()->query('order');
+
+        if (! $orderId) {
+            return;
+        }
+
+        $order = InventoryDocumentResource::findSourceOrder($this->data['type'] ?? null, $orderId, pendingOnly: true);
+
+        if (! $order) {
+            Notification::make()->title('無法帶入來源訂單')->body('請選擇目前待履約的來源訂單。')->warning()->send();
+
+            return;
+        }
+
+        $this->form->fill(array_replace($this->data, [
+            'order_id' => $order->getKey(),
+            'lines' => InventoryDocumentResource::remainingLines($order),
+        ]));
+    }
+
+    protected function handleRecordCreation(array $data): InventoryDocument
+    {
+        return WorkflowForm::save(fn (): InventoryDocument => app(InventoryWorkflow::class)->saveDraft(
+            auth()->user(),
+            $data['type'],
+            $data['document_date'],
+            $data['lines'],
+            InventoryDocumentResource::findSourceOrder($data['type'], $data['order_id'] ?? null),
+            $data['reason'] ?? null,
+        ), $this->data['lines'] ?? []);
+    }
+
+    protected function getRedirectUrl(): string
+    {
+        return InventoryDocumentResource::getUrl('view', ['record' => $this->getRecord()]);
+    }
+}
