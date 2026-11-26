@@ -57,6 +57,7 @@ class InventoryDocumentResource extends Resource
         'draft' => '草稿',
         'posted' => '已過帳',
         'reversed' => '已沖銷',
+        'void' => '已作廢',
     ];
 
     public static function viewableTypes(): array

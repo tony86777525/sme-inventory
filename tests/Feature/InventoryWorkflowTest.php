@@ -79,6 +79,24 @@ class InventoryWorkflowTest extends TestCase
         $this->assertSame(2, InventoryMovement::query()->count());
     }
 
+    public function test_receipt_draft_can_be_voided_after_its_order_is_closed(): void
+    {
+        $product = $this->product('A');
+        $order = $this->confirmedOrder('purchase', [[$product, '20', '5']]);
+        $receipt = $this->fulfillmentDraft($order, [[$order->lines->first()->id, '8']]);
+        $this->orders->close($this->manager, $order, '取消剩餘採購');
+
+        $this->rejects(fn () => $this->inventory->post($this->warehouse, $receipt), '來源訂單已結清');
+        $result = $this->inventory->void($this->warehouse, $receipt, '來源訂單已結清');
+        $this->assertSame('void', $result->status);
+        $this->assertSame('0.000', $product->stockBalance()->firstOrFail()->quantity);
+        $this->assertSame(0, InventoryMovement::count());
+        $this->assertSame('來源訂單已結清', AuditLog::where('action', 'inventory.voided')->sole()->data['reason']);
+        $this->assertSame('void', $this->inventory->void($this->warehouse, $receipt, '重送')->status);
+        $this->assertSame(1, AuditLog::where('action', 'inventory.voided')->count());
+        $this->rejects(fn () => $this->inventory->post($this->warehouse, $receipt), '過帳需要');
+    }
+
     public function test_closed_order_keeps_closed_quantity_after_reversing_a_shipment(): void
     {
         $product = $this->product('A');

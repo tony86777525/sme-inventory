@@ -47,6 +47,11 @@ class InventoryDocumentPolicy
         return $this->update($user, $document);
     }
 
+    public function void(User $user, InventoryDocument $document): bool
+    {
+        return $this->update($user, $document) || $user->hasRole('manager');
+    }
+
     public function reverse(User $user, InventoryDocument $document): bool
     {
         return $user->hasRole('manager');

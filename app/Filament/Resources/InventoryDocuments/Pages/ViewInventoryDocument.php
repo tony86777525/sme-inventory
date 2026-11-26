@@ -20,6 +20,18 @@ class ViewInventoryDocument extends ViewRecord
     {
         return [
             EditAction::make()->label('編輯草稿'),
+            Action::make('void')
+                ->label('作廢草稿')
+                ->color('danger')
+                ->visible(fn (InventoryDocument $record): bool => $record->status === 'draft')
+                ->authorize(fn (InventoryDocument $record): bool => Gate::allows('void', $record))
+                ->schema([Textarea::make('reason')->label('作廢原因')->required()->maxLength(1000)])
+                ->action(function (Action $action, InventoryDocument $record, array $data): void {
+                    WorkflowForm::run($action, '已作廢草稿', fn () => app(InventoryWorkflow::class)->void(
+                        auth()->user(), $record, $data['reason'],
+                    ));
+                    $this->redirect(InventoryDocumentResource::getUrl('view', ['record' => $record]));
+                }),
             Action::make('post')
                 ->label('過帳')
                 ->visible(fn (InventoryDocument $record): bool => $record->status === 'draft')

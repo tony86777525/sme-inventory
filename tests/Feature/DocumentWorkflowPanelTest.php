@@ -15,6 +15,8 @@ use App\Models\Product;
 use App\Models\Role;
 use App\Models\Supplier;
 use App\Models\User;
+use App\Services\InventoryWorkflow;
+use App\Services\OrderWorkflow;
 use Filament\Facades\Filament;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Livewire\Livewire;
@@ -93,6 +95,33 @@ class DocumentWorkflowPanelTest extends TestCase
             ->set('data.type', 'sales')
             ->call('callSchemaComponentMethod', 'form.party_id', 'getSearchResultsForJs', ['Sealed'])
             ->assertReturned([]);
+    }
+
+    public function test_warehouse_can_void_a_receipt_draft_after_the_purchase_order_is_closed(): void
+    {
+        $buyer = $this->account('purchasing');
+        $warehouse = $this->account('warehouse');
+        $manager = $this->account('manager');
+        $supplier = Supplier::create(['name' => '測試供應商']);
+        $product = Product::create(['sku' => 'CLOSE-1', 'name' => '測試商品', 'unit' => '盒']);
+        $orders = app(OrderWorkflow::class);
+        $inventory = app(InventoryWorkflow::class);
+        $order = $orders->saveDraft($buyer, 'purchase', $supplier->id, '2026-11-26', [
+            ['product_id' => $product->id, 'quantity' => '20', 'unit_price' => '5'],
+        ]);
+        $order = $orders->confirm($buyer, $order);
+        $receipt = $inventory->saveDraft($warehouse, 'receipt', '2026-11-26', [
+            ['order_line_id' => $order->lines->first()->id, 'quantity' => '8'],
+        ], $order);
+        $orders->close($manager, $order, '取消剩餘採購');
+
+        $this->actingAs($warehouse);
+        Livewire::test(ViewInventoryDocument::class, ['record' => $receipt->id])
+            ->callAction('void', data: ['reason' => '訂單已結清'])
+            ->assertHasNoActionErrors();
+        $this->get(InventoryDocumentResource::getUrl('view', ['record' => $receipt]))
+            ->assertOk()->assertSee('已作廢');
+        $this->assertSame('void', $receipt->fresh()->status);
     }
 
     public function test_order_quantity_is_validated_before_it_can_be_rounded(): void

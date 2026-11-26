@@ -92,6 +92,31 @@ final class InventoryWorkflow
         }, 5);
     }
 
+    public function void(User $actor, InventoryDocument $document, string $reason): InventoryDocument
+    {
+        return DB::transaction(function () use ($actor, $document, $reason): InventoryDocument {
+            [$record] = $this->lockDocumentAndOrder($document);
+            Gate::forUser($actor)->authorize('void', $record);
+
+            if ($record->status === 'void') {
+                return $record;
+            }
+
+            if ($record->status !== 'draft') {
+                DocumentValues::fail('document', '只有草稿單據可以作廢。');
+            }
+
+            $reason = DocumentValues::reason($reason);
+            $record->update(['status' => 'void']);
+            AuditLog::record($actor, 'inventory.voided', $record, [
+                'number' => $record->number,
+                'reason' => $reason,
+            ]);
+
+            return $record;
+        }, 5);
+    }
+
     public function post(User $actor, InventoryDocument $document): InventoryDocument
     {
         return DB::transaction(function () use ($actor, $document): InventoryDocument {
@@ -286,6 +311,10 @@ final class InventoryWorkflow
     private function assertSourceAvailable(?Order $order, string $type): void
     {
         $expected = $type === 'receipt' ? 'purchase' : 'sales';
+
+        if ($order?->type === $expected && $order->status === 'closed') {
+            DocumentValues::fail('order', '來源訂單已結清，無法過帳。請至庫存單據詳情作廢草稿。');
+        }
 
         if ($order === null || $order->type !== $expected || $order->status !== 'confirmed') {
             DocumentValues::fail('order', '請選擇已確認且尚有未交量的相符來源訂單。');

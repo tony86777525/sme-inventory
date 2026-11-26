@@ -47,6 +47,7 @@ class OperationLogs extends Page implements HasTable
                         'order.voided' => '作廢訂單',
                         'inventory.posted' => '單據過帳',
                         'inventory.reversed' => '沖銷單據',
+                        'inventory.voided' => '作廢庫存草稿',
                         'user.created' => '新增帳號',
                         'user.roles_changed' => '調整角色',
                         'user.status_changed' => '調整帳號狀態',
