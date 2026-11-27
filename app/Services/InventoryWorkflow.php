@@ -154,7 +154,7 @@ final class InventoryWorkflow
     {
         return DB::transaction(function () use ($actor, $receipt): ReceiptAcceptance {
             Gate::forUser($actor)->authorize('create', ReceiptAcceptance::class);
-            [$record] = $this->lockDocumentAndOrder($receipt);
+            [$record, $order] = $this->lockDocumentAndOrder($receipt);
 
             if ($record->type !== 'receipt' || ! $record->readyToPost()) {
                 DocumentValues::fail('document', '只有待過帳的收料單可以建立驗收單。');
@@ -164,6 +164,8 @@ final class InventoryWorkflow
             if ($acceptance) {
                 return $acceptance;
             }
+
+            $this->assertSourceAvailable($order, 'receipt');
 
             $acceptance = $record->acceptance()->create([
                 'number' => 'AC-'.Str::ulid(),
@@ -204,7 +206,7 @@ final class InventoryWorkflow
                 $acceptance = $acceptanceId === null ? null
                     : $record->acceptance()->whereKey($acceptanceId)->lockForUpdate()->first();
                 if ($acceptance === null) {
-                    DocumentValues::fail('document', '請由採購建立驗收單並確認驗收入庫。');
+                    DocumentValues::fail('document', '請由業務在「採購 → 驗收單」建立驗收單並確認驗收入庫。');
                 }
             }
 

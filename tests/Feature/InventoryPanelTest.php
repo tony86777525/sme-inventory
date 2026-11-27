@@ -93,7 +93,8 @@ class InventoryPanelTest extends TestCase
             ['order_line_id' => $order->lines->first()->id, 'quantity' => '1'],
         ], $order);
         $inventory->confirmReceipt($warehouse, $receipt);
-        $receipt = $inventory->acceptReceipt($purchaser, $inventory->createAcceptance($purchaser, $receipt));
+        $sales = $this->account('sales');
+        $receipt = $inventory->acceptReceipt($sales, $inventory->createAcceptance($sales, $receipt));
         $inventory->reverse($manager, $receipt, '測試沖銷明細');
         $inventory->saveDraft($warehouse, 'receipt', '2026-11-25', [
             ['order_line_id' => $order->lines->first()->id, 'quantity' => '1'],

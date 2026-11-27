@@ -16,6 +16,7 @@ use Filament\Schemas\Components\Section;
 use Filament\Schemas\Schema;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Table;
+use Illuminate\Support\Facades\Gate;
 use UnitEnum;
 
 class ReceiptAcceptanceResource extends Resource
@@ -64,9 +65,11 @@ class ReceiptAcceptanceResource extends Resource
             Section::make('來源單據')->columns(['sm' => 2, 'lg' => 4])->columnSpanFull()->schema([
                 TextEntry::make('number')->label('驗收單號'),
                 TextEntry::make('receipt.number')->label('收料單號')
-                    ->url(fn (ReceiptAcceptance $record): string => InventoryDocumentResource::getUrl('view', ['record' => $record->receipt])),
+                    ->url(fn (ReceiptAcceptance $record): ?string => Gate::allows('view', $record->receipt)
+                        ? InventoryDocumentResource::getUrl('view', ['record' => $record->receipt]) : null),
                 TextEntry::make('receipt.order.number')->label('採購單號')
-                    ->url(fn (ReceiptAcceptance $record): string => OrderResource::getUrl('view', ['record' => $record->receipt->order])),
+                    ->url(fn (ReceiptAcceptance $record): ?string => Gate::allows('view', $record->receipt->order)
+                        ? OrderResource::getUrl('view', ['record' => $record->receipt->order]) : null),
                 TextEntry::make('status')->label('狀態')->state(fn (ReceiptAcceptance $record): string => self::status($record)),
                 TextEntry::make('accepted_at')->label('入庫時間')->dateTime('Y-m-d H:i')
                     ->visible(fn (ReceiptAcceptance $record): bool => $record->accepted_at !== null),

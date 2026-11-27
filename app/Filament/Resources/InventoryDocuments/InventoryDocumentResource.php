@@ -153,7 +153,7 @@ class InventoryDocumentResource extends Resource
                 ->visible(fn (Get $get): bool => filled($get('type'))
                     && (! static::usesOrder($get('type')) || filled($get('order_id'))))
                 ->helperText(fn (Get $get): ?string => match ($get('type')) {
-                    'receipt' => '請留下本次實收的品項並填寫數量。倉管確認收料後，交由採購過帳。',
+                    'receipt' => '請留下本次實收的品項並填寫數量。倉管確認收料後，交由業務驗收入庫。',
                     'shipment' => '請留下本次處理的品項並填寫數量。您可以分批建立與過帳。',
                     'adjustment' => '增加庫存填正數，減少庫存填負數。',
                     default => null,

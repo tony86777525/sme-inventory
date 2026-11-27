@@ -6,7 +6,6 @@ use App\Filament\Resources\InventoryDocuments\InventoryDocumentResource;
 use App\Filament\Resources\ReceiptAcceptances\ReceiptAcceptanceResource;
 use App\Filament\Resources\WorkflowForm;
 use App\Models\InventoryDocument;
-use App\Models\ReceiptAcceptance;
 use App\Services\InventoryWorkflow;
 use Filament\Actions\Action;
 use Filament\Actions\EditAction;
@@ -27,9 +26,9 @@ class ViewInventoryDocument extends ViewRecord
                 ->visible(fn (InventoryDocument $record): bool => $record->type === 'receipt' && $record->status === 'draft')
                 ->authorize(fn (InventoryDocument $record): bool => Gate::allows('confirmReceipt', $record))
                 ->requiresConfirmation()
-                ->modalDescription('確認後交由採購核對過帳。確認收料單時庫存與未交量不變。')
+                ->modalDescription('確認後交由業務驗收入庫。確認收料單時庫存與未交量不變。')
                 ->action(function (Action $action, InventoryDocument $record): void {
-                    WorkflowForm::run($action, '已確認收料單，等待採購過帳', fn () => app(InventoryWorkflow::class)->confirmReceipt(
+                    WorkflowForm::run($action, '已確認收料單，等待業務驗收', fn () => app(InventoryWorkflow::class)->confirmReceipt(
                         auth()->user(), $record,
                     ));
                     $this->redirect(InventoryDocumentResource::getUrl('view', ['record' => $record]));
@@ -55,14 +54,6 @@ class ViewInventoryDocument extends ViewRecord
                 ->action(function (Action $action, InventoryDocument $record): void {
                     WorkflowForm::run($action, '已過帳', fn () => app(InventoryWorkflow::class)->post(auth()->user(), $record));
                     $this->redirect(InventoryDocumentResource::getUrl('view', ['record' => $record]));
-                }),
-            Action::make('createAcceptance')
-                ->label('建立驗收單')
-                ->visible(fn (InventoryDocument $record): bool => $record->type === 'receipt' && $record->readyToPost() && $record->acceptance === null)
-                ->authorize(fn (): bool => Gate::allows('create', ReceiptAcceptance::class))
-                ->action(function (Action $action, InventoryDocument $record): void {
-                    $acceptance = WorkflowForm::run($action, '已建立驗收單', fn () => app(InventoryWorkflow::class)->createAcceptance(auth()->user(), $record));
-                    $this->redirect(ReceiptAcceptanceResource::getUrl('view', ['record' => $acceptance]));
                 }),
             Action::make('viewAcceptance')
                 ->label('查看驗收單')

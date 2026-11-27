@@ -62,18 +62,18 @@ class InventoryWorkflowTest extends TestCase
         $first = $this->fulfillmentDraft($order, [[$sourceLine->id, '8']]);
         $this->assertSame('原商品 A', $first->lines->first()->product_name);
         $this->assertSame('17', $first->lines->first()->amount);
-        $this->rejects(fn () => $this->inventory->post($this->buyer, $first), '只有待過帳');
+        $this->rejects(fn () => $this->inventory->post($this->seller, $first), '只有待過帳');
         $this->assertSame(InventoryDocument::PENDING_POST, $this->inventory->confirmReceipt($this->warehouse, $first)->status);
         $this->inventory->confirmReceipt($this->warehouse, $first);
         $this->assertSame(1, AuditLog::where('action', 'inventory.receipt_confirmed')->count());
         $this->assertSame('0.000', $product->stockBalance()->firstOrFail()->quantity);
         $this->assertSame('20.000', $sourceLine->fresh()->remaining_quantity);
-        $this->rejects(fn () => $this->inventory->post($this->buyer, $first), '建立驗收單');
-        $acceptance = $this->inventory->createAcceptance($this->buyer, $first);
-        $this->assertSame($acceptance->id, $this->inventory->createAcceptance($this->buyer, $first)->id);
+        $this->rejects(fn () => $this->inventory->post($this->seller, $first), '建立驗收單');
+        $acceptance = $this->inventory->createAcceptance($this->seller, $first);
+        $this->assertSame($acceptance->id, $this->inventory->createAcceptance($this->seller, $first)->id);
         $this->assertSame('0.000', $product->stockBalance()->firstOrFail()->quantity);
-        $this->inventory->acceptReceipt($this->buyer, $acceptance);
-        $this->inventory->acceptReceipt($this->buyer, $acceptance);
+        $this->inventory->acceptReceipt($this->seller, $acceptance);
+        $this->inventory->acceptReceipt($this->seller, $acceptance);
         $this->assertSame('20.000', $acceptance->fresh()->comparison[0]['remaining']);
         $this->assertSame('8.000', $acceptance->fresh()->comparison[0]['received']);
 
@@ -98,10 +98,10 @@ class InventoryWorkflowTest extends TestCase
         $order = $this->confirmedOrder('purchase', [[$product, '20', '5']]);
         $receipt = $this->fulfillmentDraft($order, [[$order->lines->first()->id, '8']]);
         $this->inventory->confirmReceipt($this->warehouse, $receipt);
+        $acceptance = $this->inventory->createAcceptance($this->seller, $receipt);
         $this->orders->close($this->manager, $order, '取消剩餘採購');
 
-        $acceptance = $this->inventory->createAcceptance($this->buyer, $receipt);
-        $this->rejects(fn () => $this->inventory->acceptReceipt($this->buyer, $acceptance), '來源訂單已結清');
+        $this->rejects(fn () => $this->inventory->acceptReceipt($this->seller, $acceptance), '來源訂單已結清');
         $this->assertSame('draft', $receipt->fresh()->status);
         $result = $this->inventory->void($this->warehouse, $receipt, '來源訂單已結清');
         $this->assertSame('void', $result->status);
@@ -110,7 +110,7 @@ class InventoryWorkflowTest extends TestCase
         $this->assertSame('來源訂單已結清', AuditLog::where('action', 'inventory.voided')->sole()->data['reason']);
         $this->assertSame('void', $this->inventory->void($this->warehouse, $receipt, '重送')->status);
         $this->assertSame(1, AuditLog::where('action', 'inventory.voided')->count());
-        $this->rejects(fn () => $this->inventory->post($this->buyer, $receipt), '只有待過帳');
+        $this->rejects(fn () => $this->inventory->post($this->seller, $receipt), '只有待過帳');
     }
 
     public function test_warehouse_cannot_post_a_confirmed_receipt(): void
@@ -238,9 +238,9 @@ class InventoryWorkflowTest extends TestCase
         $competing = $this->fulfillmentDraft($order, [[$sourceLine->id, '5']]);
         $this->receive($competing);
 
-        $acceptance = $this->inventory->createAcceptance($this->buyer, $draft);
+        $acceptance = $this->inventory->createAcceptance($this->seller, $draft);
         $oldReview = ReceiptAcceptance::comparisonFingerprint($acceptance->currentComparison());
-        $this->rejects(fn () => $this->inventory->acceptReceipt($this->buyer, $acceptance), '超過來源明細的未交量 5.000');
+        $this->rejects(fn () => $this->inventory->acceptReceipt($this->seller, $acceptance), '超過來源明細的未交量 5.000');
         $this->assertNull($acceptance->fresh()->accepted_at);
 
         $this->assertSame('draft', $draft->fresh()->status);
@@ -251,10 +251,10 @@ class InventoryWorkflowTest extends TestCase
             ['order_line_id' => $sourceLine->id, 'quantity' => '5'],
         ], $order, document: $draft);
         $this->inventory->confirmReceipt($this->warehouse, $correction);
-        $this->rejects(fn () => $this->inventory->acceptReceipt($this->buyer, $acceptance, $oldReview), '重新比對');
+        $this->rejects(fn () => $this->inventory->acceptReceipt($this->seller, $acceptance, $oldReview), '重新比對');
         $this->assertSame(InventoryDocument::PENDING_POST, $correction->fresh()->status);
         $review = ReceiptAcceptance::comparisonFingerprint($acceptance->fresh()->currentComparison());
-        $this->inventory->acceptReceipt($this->buyer, $acceptance, $review);
+        $this->inventory->acceptReceipt($this->seller, $acceptance, $review);
         $this->assertSame('10.000', $product->stockBalance()->firstOrFail()->quantity);
         $this->assertSame('fulfilled', $order->fresh()->status);
         $this->assertSame(2, InventoryMovement::count());
@@ -319,7 +319,7 @@ class InventoryWorkflowTest extends TestCase
     private function receive(InventoryDocument $receipt): void
     {
         $this->inventory->confirmReceipt($this->warehouse, $receipt);
-        $this->inventory->acceptReceipt($this->buyer, $this->inventory->createAcceptance($this->buyer, $receipt));
+        $this->inventory->acceptReceipt($this->seller, $this->inventory->createAcceptance($this->seller, $receipt));
     }
 
     private function confirmedOrder(string $type, array $lines): Order
