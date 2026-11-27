@@ -8,6 +8,8 @@ use App\Filament\Resources\InventoryDocuments\Pages\ViewInventoryDocument;
 use App\Filament\Resources\Orders\OrderResource;
 use App\Filament\Resources\Orders\Pages\CreateOrder;
 use App\Filament\Resources\Orders\Pages\ViewOrder;
+use App\Filament\Resources\ReceiptAcceptances\Pages\ViewReceiptAcceptance;
+use App\Filament\Resources\ReceiptAcceptances\ReceiptAcceptanceResource;
 use App\Filament\Widgets\WorkOverview;
 use App\Models\Customer;
 use App\Models\InventoryDocument;
@@ -123,9 +125,10 @@ class DocumentWorkflowPanelTest extends TestCase
         $orders->close($manager, $order, '取消剩餘採購');
 
         $this->actingAs($buyer);
-        $receiptUrl = InventoryDocumentResource::getUrl('view', ['record' => $receipt]);
-        Livewire::test(ViewInventoryDocument::class, ['record' => $receipt->id])
-            ->callAction('post')
+        $acceptance = $inventory->createAcceptance($buyer, $receipt);
+        $receiptUrl = ReceiptAcceptanceResource::getUrl('view', ['record' => $acceptance]);
+        Livewire::test(ViewReceiptAcceptance::class, ['record' => $acceptance->id])
+            ->callAction('accept')
             ->assertNotified('無法完成作業')
             ->assertRedirect($receiptUrl);
         Livewire::test(ViewInventoryDocument::class, ['record' => $receipt->id])
@@ -221,6 +224,20 @@ class DocumentWorkflowPanelTest extends TestCase
             $this->actingAs($purchaser);
             Livewire::withoutLazyLoading()->test(WorkOverview::class)
                 ->assertSee('待過帳收料單');
+            Livewire::test(ViewInventoryDocument::class, ['record' => $document->id])
+                ->assertActionHidden('post')
+                ->callAction('createAcceptance')
+                ->assertRedirect();
+            $acceptance = $document->acceptance()->sole();
+            Livewire::test(ViewReceiptAcceptance::class, ['record' => $acceptance->id])
+                ->assertSee('入庫前未交量')
+                ->assertSee('本次實收量')
+                ->assertSee('7.000')
+                ->callAction('accept')
+                ->assertRedirect();
+            $this->assertNotNull($acceptance->fresh()->accepted_at);
+
+            return $document->refresh();
         }
 
         Livewire::test(ViewInventoryDocument::class, ['record' => $document->getRouteKey()])

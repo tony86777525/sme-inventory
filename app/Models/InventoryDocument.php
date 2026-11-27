@@ -47,6 +47,11 @@ class InventoryDocument extends Model
         return $this->hasMany(InventoryDocumentLine::class)->orderBy('id');
     }
 
+    public function acceptance(): HasOne
+    {
+        return $this->hasOne(ReceiptAcceptance::class, 'receipt_id');
+    }
+
     public function reversal(): HasOne
     {
         return $this->hasOne(self::class, 'reversal_of_id');

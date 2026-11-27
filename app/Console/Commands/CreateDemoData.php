@@ -54,7 +54,8 @@ class CreateDemoData extends Command
             $receipt = $inventory->saveDraft($actor, 'receipt', $today, [
                 ['order_line_id' => $purchase->lines->first()->id, 'quantity' => '8'],
             ], $purchase);
-            $inventory->post($actor, $inventory->confirmReceipt($actor, $receipt));
+            $inventory->confirmReceipt($actor, $receipt);
+            $inventory->acceptReceipt($actor, $inventory->createAcceptance($actor, $receipt));
 
             $sale = $orders->saveDraft($actor, 'sales', $customer->id, $today, [
                 ['product_id' => $product->id, 'quantity' => '20', 'unit_price' => '120'],

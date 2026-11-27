@@ -47,6 +47,8 @@ class OperationLogs extends Page implements HasTable
                         'order.voided' => '作廢訂單',
                         'inventory.posted' => '單據過帳',
                         'inventory.receipt_confirmed' => '確認收料單',
+                        'inventory.acceptance_created' => '建立驗收單',
+                        'inventory.acceptance_completed' => '確認驗收入庫',
                         'inventory.receipt_returned' => '收料單退回草稿',
                         'inventory.reversed' => '沖銷單據',
                         'inventory.voided' => '作廢庫存單據',

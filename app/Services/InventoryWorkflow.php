@@ -9,12 +9,14 @@ use App\Models\InventoryMovement;
 use App\Models\Order;
 use App\Models\OrderLine;
 use App\Models\Product;
+use App\Models\ReceiptAcceptance;
 use App\Models\StockBalance;
 use App\Models\User;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
 final class InventoryWorkflow
@@ -145,7 +147,45 @@ final class InventoryWorkflow
 
     public function post(User $actor, InventoryDocument $document): InventoryDocument
     {
-        $result = DB::transaction(function () use ($actor, $document): InventoryDocument|ValidationException {
+        return $this->postDocument($actor, $document);
+    }
+
+    public function createAcceptance(User $actor, InventoryDocument $receipt): ReceiptAcceptance
+    {
+        return DB::transaction(function () use ($actor, $receipt): ReceiptAcceptance {
+            Gate::forUser($actor)->authorize('create', ReceiptAcceptance::class);
+            [$record] = $this->lockDocumentAndOrder($receipt);
+
+            if ($record->type !== 'receipt' || ! $record->readyToPost()) {
+                DocumentValues::fail('document', '只有待過帳的收料單可以建立驗收單。');
+            }
+
+            $acceptance = $record->acceptance()->lockForUpdate()->first();
+            if ($acceptance) {
+                return $acceptance;
+            }
+
+            $acceptance = $record->acceptance()->create([
+                'number' => 'AC-'.Str::ulid(),
+                'created_by' => $actor->id,
+            ]);
+
+            AuditLog::record($actor, 'inventory.acceptance_created', $acceptance, ['number' => $acceptance->number]);
+
+            return $acceptance;
+        }, 5);
+    }
+
+    public function acceptReceipt(User $actor, ReceiptAcceptance $acceptance, ?string $reviewedComparison = null): InventoryDocument
+    {
+        Gate::forUser($actor)->authorize('accept', $acceptance);
+
+        return $this->postDocument($actor, $acceptance->receipt, $acceptance->getKey(), $reviewedComparison);
+    }
+
+    private function postDocument(User $actor, InventoryDocument $document, ?int $acceptanceId = null, ?string $reviewedComparison = null): InventoryDocument
+    {
+        $result = DB::transaction(function () use ($actor, $document, $acceptanceId, $reviewedComparison): InventoryDocument|ValidationException {
             [$record, $order] = $this->lockDocumentAndOrder($document);
             Gate::forUser($actor)->authorize('post', $record);
 
@@ -157,6 +197,15 @@ final class InventoryWorkflow
 
             if ($record->type === 'receipt' && ! $record->readyToPost()) {
                 DocumentValues::fail('document', '只有待過帳的收料單可以過帳。請由倉管先確認收料單。');
+            }
+
+            $acceptance = null;
+            if ($record->type === 'receipt') {
+                $acceptance = $acceptanceId === null ? null
+                    : $record->acceptance()->whereKey($acceptanceId)->lockForUpdate()->first();
+                if ($acceptance === null) {
+                    DocumentValues::fail('document', '請由採購建立驗收單並確認驗收入庫。');
+                }
             }
 
             if (! $record->readyToPost() || $lines->isEmpty()) {
@@ -204,6 +253,12 @@ final class InventoryWorkflow
                 ]);
             }
 
+            $comparison = $acceptance ? ReceiptAcceptance::compareLines($lines, $orderLines) : null;
+            if ($comparison !== null && $reviewedComparison !== null
+                && $reviewedComparison !== ReceiptAcceptance::comparisonFingerprint($comparison)) {
+                DocumentValues::fail('document', '收料或未交量已更新，請重新比對後確認驗收入庫。');
+            }
+
             foreach ($newQuantities as $productId => $quantity) {
                 $balances[$productId]->update(['quantity' => $quantity]);
             }
@@ -228,6 +283,14 @@ final class InventoryWorkflow
                 'posted_at' => $postedAt,
                 'posted_by' => $actor->id,
             ]);
+            if ($acceptance) {
+                $acceptance->update([
+                    'accepted_at' => $postedAt,
+                    'accepted_by' => $actor->id,
+                    'comparison' => $comparison,
+                ]);
+                AuditLog::record($actor, 'inventory.acceptance_completed', $acceptance, ['number' => $acceptance->number]);
+            }
             AuditLog::record($actor, 'inventory.posted', $record, [
                 'number' => $record->number,
                 'type' => $record->type,
