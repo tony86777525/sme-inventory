@@ -33,7 +33,7 @@ class ViewOrder extends ViewRecord
                     $this->returnToOrder($record);
                 }),
             Action::make('createInventoryDocument')
-                ->label(fn (Order $record): string => $record->type === 'purchase' ? '建立入庫單' : '建立出貨單')
+                ->label(fn (Order $record): string => $record->type === 'purchase' ? '建立收料單' : '建立出貨單')
                 ->visible(fn (Order $record): bool => $record->status === 'confirmed')
                 ->authorize(fn (Order $record): bool => Gate::allows('create', [
                     InventoryDocument::class, $record->type === 'purchase' ? 'receipt' : 'shipment',

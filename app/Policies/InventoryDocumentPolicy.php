@@ -44,7 +44,19 @@ class InventoryDocumentPolicy
 
     public function post(User $user, InventoryDocument $document): bool
     {
-        return $this->update($user, $document);
+        return $document->type === 'receipt'
+            ? $this->postReceipt($user)
+            : $this->update($user, $document);
+    }
+
+    public function postReceipt(User $user): bool
+    {
+        return $user->hasRole('purchasing');
+    }
+
+    public function confirmReceipt(User $user, InventoryDocument $document): bool
+    {
+        return $document->type === 'receipt' && $user->hasRole('warehouse');
     }
 
     public function void(User $user, InventoryDocument $document): bool

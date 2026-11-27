@@ -46,7 +46,7 @@ class InventoryDocumentResource extends Resource
     protected static string|\BackedEnum|null $navigationIcon = 'heroicon-o-document-text';
 
     public const TYPES = [
-        'receipt' => '入庫單',
+        'receipt' => '收料單',
         'shipment' => '出貨單',
         'opening' => '期初開帳',
         'adjustment' => '庫存調整',
@@ -55,6 +55,7 @@ class InventoryDocumentResource extends Resource
 
     public const STATUS_LABELS = [
         'draft' => '草稿',
+        InventoryDocument::PENDING_POST => '待過帳',
         'posted' => '已過帳',
         'reversed' => '已沖銷',
         'void' => '已作廢',
@@ -152,7 +153,8 @@ class InventoryDocumentResource extends Resource
                 ->visible(fn (Get $get): bool => filled($get('type'))
                     && (! static::usesOrder($get('type')) || filled($get('order_id'))))
                 ->helperText(fn (Get $get): ?string => match ($get('type')) {
-                    'receipt', 'shipment' => '請留下本次處理的品項並填寫數量。您可以分批建立與過帳。',
+                    'receipt' => '請留下本次實收的品項並填寫數量。倉管確認收料後，交由採購過帳。',
+                    'shipment' => '請留下本次處理的品項並填寫數量。您可以分批建立與過帳。',
                     'adjustment' => '增加庫存填正數，減少庫存填負數。',
                     default => null,
                 })
@@ -331,7 +333,7 @@ class InventoryDocumentResource extends Resource
     {
         return match ($status) {
             'posted' => 'success',
-            'reversed' => 'warning',
+            InventoryDocument::PENDING_POST, 'reversed' => 'warning',
             default => 'gray',
         };
     }

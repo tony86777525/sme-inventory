@@ -10,6 +10,8 @@ use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class InventoryDocument extends Model
 {
+    public const PENDING_POST = 'pending_post';
+
     protected $fillable = [
         'number', 'type', 'status', 'document_date', 'order_id', 'reason',
         'created_by', 'posted_at', 'posted_by', 'reversed_at', 'reversed_by', 'reversal_of_id',
@@ -27,6 +29,17 @@ class InventoryDocument extends Model
     public function order(): BelongsTo
     {
         return $this->belongsTo(Order::class);
+    }
+
+    public function readyToPost(): bool
+    {
+        return $this->status === ($this->type === 'receipt' ? self::PENDING_POST : 'draft');
+    }
+
+    public function canBeVoided(): bool
+    {
+        return $this->status === 'draft'
+            || ($this->type === 'receipt' && $this->status === self::PENDING_POST);
     }
 
     public function lines(): HasMany

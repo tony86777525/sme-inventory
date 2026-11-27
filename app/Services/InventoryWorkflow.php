@@ -15,6 +15,7 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
 
 final class InventoryWorkflow
 {
@@ -102,8 +103,8 @@ final class InventoryWorkflow
                 return $record;
             }
 
-            if ($record->status !== 'draft') {
-                DocumentValues::fail('document', '只有草稿單據可以作廢。');
+            if (! $record->canBeVoided()) {
+                DocumentValues::fail('document', '只有草稿或待過帳收料單可以作廢。');
             }
 
             $reason = DocumentValues::reason($reason);
@@ -117,9 +118,34 @@ final class InventoryWorkflow
         }, 5);
     }
 
-    public function post(User $actor, InventoryDocument $document): InventoryDocument
+    public function confirmReceipt(User $actor, InventoryDocument $document): InventoryDocument
     {
         return DB::transaction(function () use ($actor, $document): InventoryDocument {
+            [$record, $order] = $this->lockDocumentAndOrder($document);
+            Gate::forUser($actor)->authorize('confirmReceipt', $record);
+
+            if ($record->status === InventoryDocument::PENDING_POST) {
+                return $record;
+            }
+
+            $lines = $record->lines()->lockForUpdate()->get();
+            if ($record->status !== 'draft' || $lines->isEmpty()) {
+                DocumentValues::fail('document', '只有具備品項的收料草稿可以確認。');
+            }
+
+            $this->assertSourceAvailable($order, 'receipt');
+            $this->verifyFulfillment($lines, $this->lockOrderLines($order));
+
+            $record->update(['status' => InventoryDocument::PENDING_POST]);
+            AuditLog::record($actor, 'inventory.receipt_confirmed', $record, ['number' => $record->number]);
+
+            return $record->setRelation('lines', $lines);
+        }, 5);
+    }
+
+    public function post(User $actor, InventoryDocument $document): InventoryDocument
+    {
+        $result = DB::transaction(function () use ($actor, $document): InventoryDocument|ValidationException {
             [$record, $order] = $this->lockDocumentAndOrder($document);
             Gate::forUser($actor)->authorize('post', $record);
 
@@ -129,7 +155,11 @@ final class InventoryWorkflow
 
             $lines = $record->lines()->lockForUpdate()->get();
 
-            if ($record->status !== 'draft' || $lines->isEmpty()) {
+            if ($record->type === 'receipt' && ! $record->readyToPost()) {
+                DocumentValues::fail('document', '只有待過帳的收料單可以過帳。請由倉管先確認收料單。');
+            }
+
+            if (! $record->readyToPost() || $lines->isEmpty()) {
                 DocumentValues::fail('document', '過帳需要至少一筆品項的草稿單據。');
             }
 
@@ -137,27 +167,46 @@ final class InventoryWorkflow
             $fulfilled = [];
             $fulfillment = in_array($record->type, ['receipt', 'shipment'], true);
 
-            if ($fulfillment) {
-                $this->assertSourceAvailable($order, $record->type);
-                $orderLines = $this->lockOrderLines($order);
-                $fulfilled = $this->verifyFulfillment($lines, $orderLines);
-            } elseif ($order !== null || ! in_array($record->type, ['opening', 'adjustment'], true)) {
-                DocumentValues::fail('document', '單據類型與來源不符。');
+            try {
+                if ($fulfillment) {
+                    $this->assertSourceAvailable($order, $record->type);
+                    $orderLines = $this->lockOrderLines($order);
+                    $fulfilled = $this->verifyFulfillment($lines, $orderLines);
+                } elseif ($order !== null || ! in_array($record->type, ['opening', 'adjustment'], true)) {
+                    DocumentValues::fail('document', '單據類型與來源不符。');
+                }
+
+                $balances = $this->lockBalances($lines);
+                $deltas = [];
+                foreach ($lines as $line) {
+                    $this->assertPostableLine($line, $record->type, $fulfilled);
+                    $deltas[$line->id] = $record->type === 'shipment' ? bcsub('0', $line->quantity, 3) : $line->quantity;
+                }
+
+                if ($record->type === 'opening') {
+                    $this->assertOpeningAllowed($lines);
+                }
+
+                $newQuantities = $this->calculateBalances($lines, $balances, $deltas);
+            } catch (ValidationException $exception) {
+                if ($record->type !== 'receipt') {
+                    throw $exception;
+                }
+
+                $record->update(['status' => 'draft']);
+                AuditLog::record($actor, 'inventory.receipt_returned', $record, [
+                    'number' => $record->number,
+                    'reason' => $exception->getMessage(),
+                ]);
+
+                return ValidationException::withMessages($exception->errors() + [
+                    'receipt_status' => ['收料單已退回草稿，請由倉管處理。'],
+                ]);
             }
 
-            $balances = $this->lockBalances($lines);
-            $deltas = [];
-
-            foreach ($lines as $line) {
-                $this->assertPostableLine($line, $record->type, $fulfilled);
-                $deltas[$line->id] = $record->type === 'shipment' ? bcsub('0', $line->quantity, 3) : $line->quantity;
+            foreach ($newQuantities as $productId => $quantity) {
+                $balances[$productId]->update(['quantity' => $quantity]);
             }
-
-            if ($record->type === 'opening') {
-                $this->assertOpeningAllowed($lines);
-            }
-
-            $this->applyDeltas($lines, $balances, $deltas);
 
             $postedAt = now();
 
@@ -186,6 +235,12 @@ final class InventoryWorkflow
 
             return $record->setRelation('lines', $lines);
         }, 5);
+
+        if ($result instanceof ValidationException) {
+            throw $result;
+        }
+
+        return $result;
     }
 
     public function reverse(User $actor, InventoryDocument $document, string $reason): InventoryDocument
@@ -229,7 +284,9 @@ final class InventoryWorkflow
                 }
             }
 
-            $this->applyDeltas($lines, $balances, $deltas);
+            foreach ($this->calculateBalances($lines, $balances, $deltas) as $productId => $quantity) {
+                $balances[$productId]->update(['quantity' => $quantity]);
+            }
 
             $postedAt = now();
             $reversal = InventoryDocument::query()->create([
@@ -454,9 +511,10 @@ final class InventoryWorkflow
         }
     }
 
-    private function applyDeltas(Collection $lines, Collection $balances, array $deltas): void
+    private function calculateBalances(Collection $lines, Collection $balances, array $deltas): array
     {
         $groups = $lines->groupBy('product_id');
+        $quantities = [];
 
         foreach ($groups as $productId => $entries) {
             $first = $entries->first();
@@ -479,8 +537,10 @@ final class InventoryWorkflow
                 DocumentValues::fail('document', "品號 {$first->product_sku} 超過可保存的庫存數量。");
             }
 
-            $balance->update(['quantity' => $after]);
+            $quantities[$productId] = $after;
         }
+
+        return $quantities;
     }
 
     private function recordFulfillment(Order $order, Collection $orderLines, array $changes): void
