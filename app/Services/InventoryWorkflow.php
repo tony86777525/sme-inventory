@@ -12,12 +12,13 @@ use App\Models\Product;
 use App\Models\ReceiptAcceptance;
 use App\Models\StockBalance;
 use App\Models\User;
+use App\Models\Warehouse;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
-use Illuminate\Validation\ValidationException;
 
 final class InventoryWorkflow
 {
@@ -32,6 +33,7 @@ final class InventoryWorkflow
         ?Order $order = null,
         ?string $reason = null,
         ?InventoryDocument $document = null,
+        ?int $warehouseId = null,
     ): InventoryDocument {
         $fulfillment = in_array($type, ['receipt', 'shipment'], true);
         $idField = $fulfillment ? 'order_line_id' : 'product_id';
@@ -46,7 +48,7 @@ final class InventoryWorkflow
             ],
         )->validate();
 
-        return DB::transaction(function () use ($actor, $type, $date, $input, $order, $reason, $document, $fulfillment): InventoryDocument {
+        return DB::transaction(function () use ($actor, $type, $date, $input, $order, $reason, $document, $fulfillment, $warehouseId): InventoryDocument {
             if ($document === null) {
                 Gate::forUser($actor)->authorize('create', [InventoryDocument::class, $type]);
                 $record = new InventoryDocument;
@@ -72,9 +74,13 @@ final class InventoryWorkflow
                 $lines = $this->draftStockLines($type, $input['lines']);
             }
 
+            $warehouseId ??= $record->warehouse_id ?? Warehouse::defaultId();
+            $this->assertActiveWarehouse($warehouseId);
+
             $record->fill([
                 'document_date' => $date,
                 'reason' => $reason,
+                'warehouse_id' => $warehouseId,
             ]);
 
             if (! $record->exists) {
@@ -106,7 +112,7 @@ final class InventoryWorkflow
             }
 
             if (! $record->canBeVoided()) {
-                DocumentValues::fail('document', '只有草稿或待過帳收料單可以作廢。');
+                DocumentValues::fail('document', '只有草稿或待驗收收料單可以作廢。');
             }
 
             $reason = DocumentValues::reason($reason);
@@ -136,7 +142,9 @@ final class InventoryWorkflow
             }
 
             $this->assertSourceAvailable($order, 'receipt');
-            $this->verifyFulfillment($lines, $this->lockOrderLines($order));
+            $this->assertActiveWarehouse($record->warehouse_id);
+            $pendingLines = $this->lockPendingReceipts($order)->flatMap(fn (InventoryDocument $receipt) => $receipt->lines);
+            $this->verifyFulfillment($pendingLines->concat($lines), $this->lockOrderLines($order));
 
             $record->update(['status' => InventoryDocument::PENDING_POST]);
             AuditLog::record($actor, 'inventory.receipt_confirmed', $record, ['number' => $record->number]);
@@ -150,169 +158,274 @@ final class InventoryWorkflow
         return $this->postDocument($actor, $document);
     }
 
-    public function createAcceptance(User $actor, InventoryDocument $receipt): ReceiptAcceptance
+    public function previewPurchaseAcceptance(User $actor, Order $order): array
     {
-        return DB::transaction(function () use ($actor, $receipt): ReceiptAcceptance {
-            Gate::forUser($actor)->authorize('create', ReceiptAcceptance::class);
-            [$record, $order] = $this->lockDocumentAndOrder($receipt);
+        Gate::forUser($actor)->authorize('create', ReceiptAcceptance::class);
 
-            if ($record->type !== 'receipt' || ! $record->readyToPost()) {
-                DocumentValues::fail('document', '只有待過帳的收料單可以建立驗收單。');
+        return DB::transaction(function () use ($order): array {
+            $record = $this->lockOrder($order->getKey());
+            $this->assertSourceAvailable($record, 'receipt');
+
+            return $this->purchaseComparison($this->lockOrderLines($record), $this->lockPendingReceipts($record));
+        }, 5);
+    }
+
+    public function acceptPurchase(User $actor, Order $order, string $reviewedComparison): ReceiptAcceptance
+    {
+        Gate::forUser($actor)->authorize('create', ReceiptAcceptance::class);
+
+        return DB::transaction(function () use ($actor, $order, $reviewedComparison): ReceiptAcceptance {
+            $record = $this->lockOrder($order->getKey());
+            $existing = ReceiptAcceptance::query()->where('order_id', $record->id)
+                ->where('review_fingerprint', $reviewedComparison)->whereNull('reversed_at')
+                ->lockForUpdate()->first();
+            if ($existing !== null) {
+                return $existing;
             }
 
-            $acceptance = $record->acceptance()->lockForUpdate()->first();
-            if ($acceptance) {
-                return $acceptance;
+            $this->assertSourceAvailable($record, 'receipt');
+            $orderLines = $this->lockOrderLines($record);
+            $receipts = $this->lockPendingReceipts($record);
+            $comparison = $this->purchaseComparison($orderLines, $receipts);
+            if ($reviewedComparison !== ReceiptAcceptance::comparisonFingerprint($comparison)) {
+                DocumentValues::fail('document', '採購單、收料單或倉別已變更，請重新核對後確認驗收。');
+            }
+            if ($receipts->isEmpty()) {
+                DocumentValues::fail('document', '請先由倉管確認收料單。');
             }
 
-            $this->assertSourceAvailable($order, 'receipt');
+            $lines = $receipts->flatMap(fn (InventoryDocument $receipt) => $receipt->lines);
+            $fulfilled = $this->verifyFulfillment($lines, $orderLines);
+            if (collect($comparison['items'])->contains(fn (array $item): bool => bccomp($item['outstanding'], '0', 3) !== 0)) {
+                DocumentValues::fail('document', '所有品項收齊後才能驗收入庫，請補收或由採購調減訂購量。');
+            }
 
-            $acceptance = $record->acceptance()->create([
+            $postedAt = now();
+            $acceptance = ReceiptAcceptance::query()->create([
                 'number' => 'AC-'.Str::ulid(),
+                'order_id' => $record->id,
                 'created_by' => $actor->id,
+                'accepted_by' => $actor->id,
+                'accepted_at' => $postedAt,
+                'comparison' => $comparison,
+                'review_fingerprint' => $reviewedComparison,
             ]);
 
-            AuditLog::record($actor, 'inventory.acceptance_created', $acceptance, ['number' => $acceptance->number]);
+            foreach ($receipts->groupBy('warehouse_id')->sortKeys() as $warehouseId => $batches) {
+                $this->assertActiveWarehouse($warehouseId);
+                $warehouseLines = $batches->flatMap(fn (InventoryDocument $receipt) => $receipt->lines);
+                $deltas = [];
+                foreach ($warehouseLines as $line) {
+                    $this->assertPostableLine($line, 'receipt', $fulfilled);
+                    $deltas[$line->id] = $line->quantity;
+                }
+
+                $this->updateBalances($warehouseLines, $warehouseId, $deltas);
+
+                foreach ($batches as $receipt) {
+                    $receipt->acceptance()->associate($acceptance);
+                    $this->writePosting($actor, $receipt, $receipt->lines, $deltas, $postedAt);
+                }
+            }
+
+            $this->recordFulfillment($record, $orderLines, $fulfilled);
+            AuditLog::record($actor, 'inventory.acceptance_completed', $acceptance, [
+                'number' => $acceptance->number,
+                'order_number' => $record->number,
+                'receipt_numbers' => $receipts->pluck('number')->all(),
+            ]);
 
             return $acceptance;
         }, 5);
     }
 
-    public function acceptReceipt(User $actor, ReceiptAcceptance $acceptance, ?string $reviewedComparison = null): InventoryDocument
+    public function reverseAcceptance(User $actor, ReceiptAcceptance $acceptance, string $reason): ReceiptAcceptance
     {
-        Gate::forUser($actor)->authorize('accept', $acceptance);
+        Gate::forUser($actor)->authorize('reverse', $acceptance);
 
-        return $this->postDocument($actor, $acceptance->receipt, $acceptance->getKey(), $reviewedComparison);
+        return DB::transaction(function () use ($actor, $acceptance, $reason): ReceiptAcceptance {
+            $this->lockOrder($acceptance->order_id);
+            $record = ReceiptAcceptance::query()->lockForUpdate()->findOrFail($acceptance->id);
+            if ($record->reversed_at !== null) {
+                return $record;
+            }
+
+            $reason = DocumentValues::reason($reason);
+            $receipts = $record->receipts()
+                ->with(['lines' => fn ($query) => $query->lockForUpdate()])
+                ->orderBy('warehouse_id')->orderBy('id')->lockForUpdate()->get();
+            if ($receipts->isEmpty() || $receipts->contains(fn (InventoryDocument $receipt): bool => $receipt->status !== 'posted')) {
+                DocumentValues::fail('document', '驗收單的入庫記錄不完整，無法沖銷。');
+            }
+
+            foreach ($receipts->groupBy('warehouse_id')->sortKeys() as $warehouseId => $batches) {
+                $this->lockBalances($batches->flatMap(fn (InventoryDocument $receipt) => $receipt->lines), $warehouseId);
+            }
+
+            foreach ($receipts as $receipt) {
+                $this->reverseDocument($actor, $receipt, $reason, grouped: true);
+            }
+
+            $record->update(['reversed_at' => now()]);
+            AuditLog::record($actor, 'inventory.acceptance_reversed', $record, [
+                'number' => $record->number,
+                'reason' => $reason,
+            ]);
+
+            return $record;
+        }, 5);
     }
 
-    private function postDocument(User $actor, InventoryDocument $document, ?int $acceptanceId = null, ?string $reviewedComparison = null): InventoryDocument
+    private function lockPendingReceipts(Order $order): Collection
     {
-        $result = DB::transaction(function () use ($actor, $document, $acceptanceId, $reviewedComparison): InventoryDocument|ValidationException {
+        return $order->inventoryDocuments()->where('type', 'receipt')
+            ->where('status', InventoryDocument::PENDING_POST)
+            ->with(['lines' => fn ($query) => $query->lockForUpdate(), 'warehouse'])
+            ->orderBy('id')->lockForUpdate()->get();
+    }
+
+    private function purchaseComparison(Collection $orderLines, Collection $receipts): array
+    {
+        $received = [];
+        $batches = [];
+        foreach ($receipts as $receipt) {
+            $batches[] = [
+                'id' => $receipt->id,
+                'number' => $receipt->number,
+                'warehouse_id' => $receipt->warehouse_id,
+                'warehouse' => $receipt->warehouse->name,
+                'lines' => $receipt->lines->map(function (InventoryDocumentLine $line) use (&$received): array {
+                    $lineId = $line->order_line_id;
+                    $received[$lineId] = bcadd($received[$lineId] ?? '0', $line->quantity, 3);
+
+                    return [
+                        'id' => $line->id,
+                        'order_line_id' => $lineId,
+                        'product' => $line->product_sku.' '.$line->product_name,
+                        'unit' => $line->unit,
+                        'quantity' => $line->quantity,
+                    ];
+                })->all(),
+            ];
+        }
+
+        return [
+            'items' => $orderLines->map(fn (OrderLine $line): array => [
+                'id' => $line->id,
+                'product' => $line->product_sku.' '.$line->product_name,
+                'unit' => $line->unit,
+                'ordered' => $line->quantity,
+                'processed' => $line->processed_quantity,
+                'received' => $received[$line->id] ?? '0.000',
+                'outstanding' => bcsub($line->remaining_quantity, $received[$line->id] ?? '0.000', 3),
+            ])->values()->all(),
+            'receipts' => $batches,
+        ];
+    }
+
+    private function postDocument(User $actor, InventoryDocument $document): InventoryDocument
+    {
+        return DB::transaction(function () use ($actor, $document): InventoryDocument {
             [$record, $order] = $this->lockDocumentAndOrder($document);
             Gate::forUser($actor)->authorize('post', $record);
 
+            if ($record->type === 'receipt') {
+                DocumentValues::fail('document', '請由採購在「採購 → 驗收單」完成整單驗收入庫。');
+            }
             if (in_array($record->status, ['posted', 'reversed'], true)) {
                 return $record->setRelation('lines', $record->lines()->lockForUpdate()->get());
             }
 
             $lines = $record->lines()->lockForUpdate()->get();
-
-            if ($record->type === 'receipt' && ! $record->readyToPost()) {
-                DocumentValues::fail('document', '只有待過帳的收料單可以過帳。請由倉管先確認收料單。');
-            }
-
-            $acceptance = null;
-            if ($record->type === 'receipt') {
-                $acceptance = $acceptanceId === null ? null
-                    : $record->acceptance()->whereKey($acceptanceId)->lockForUpdate()->first();
-                if ($acceptance === null) {
-                    DocumentValues::fail('document', '請由業務在「採購 → 驗收單」建立驗收單並確認驗收入庫。');
-                }
-            }
-
             if (! $record->readyToPost() || $lines->isEmpty()) {
                 DocumentValues::fail('document', '過帳需要至少一筆品項的草稿單據。');
             }
 
             $orderLines = collect();
             $fulfilled = [];
-            $fulfillment = in_array($record->type, ['receipt', 'shipment'], true);
-
-            try {
-                if ($fulfillment) {
-                    $this->assertSourceAvailable($order, $record->type);
-                    $orderLines = $this->lockOrderLines($order);
-                    $fulfilled = $this->verifyFulfillment($lines, $orderLines);
-                } elseif ($order !== null || ! in_array($record->type, ['opening', 'adjustment'], true)) {
-                    DocumentValues::fail('document', '單據類型與來源不符。');
-                }
-
-                $balances = $this->lockBalances($lines);
-                $deltas = [];
-                foreach ($lines as $line) {
-                    $this->assertPostableLine($line, $record->type, $fulfilled);
-                    $deltas[$line->id] = $record->type === 'shipment' ? bcsub('0', $line->quantity, 3) : $line->quantity;
-                }
-
-                if ($record->type === 'opening') {
-                    $this->assertOpeningAllowed($lines);
-                }
-
-                $newQuantities = $this->calculateBalances($lines, $balances, $deltas);
-            } catch (ValidationException $exception) {
-                if ($record->type !== 'receipt') {
-                    throw $exception;
-                }
-
-                $record->update(['status' => 'draft']);
-                AuditLog::record($actor, 'inventory.receipt_returned', $record, [
-                    'number' => $record->number,
-                    'reason' => $exception->getMessage(),
-                ]);
-
-                return ValidationException::withMessages($exception->errors() + [
-                    'receipt_status' => ['收料單已退回草稿，請由倉管處理。'],
-                ]);
+            if ($record->type === 'shipment') {
+                $this->assertSourceAvailable($order, 'shipment');
+                $orderLines = $this->lockOrderLines($order);
+                $fulfilled = $this->verifyFulfillment($lines, $orderLines);
+            } elseif ($order !== null || ! in_array($record->type, ['opening', 'adjustment'], true)) {
+                DocumentValues::fail('document', '單據類型與來源不符。');
             }
 
-            $comparison = $acceptance ? ReceiptAcceptance::compareLines($lines, $orderLines) : null;
-            if ($comparison !== null && $reviewedComparison !== null
-                && $reviewedComparison !== ReceiptAcceptance::comparisonFingerprint($comparison)) {
-                DocumentValues::fail('document', '收料或未交量已更新，請重新比對後確認驗收入庫。');
-            }
-
-            foreach ($newQuantities as $productId => $quantity) {
-                $balances[$productId]->update(['quantity' => $quantity]);
-            }
-
-            $postedAt = now();
-
+            $this->assertActiveWarehouse($record->warehouse_id);
+            $deltas = [];
             foreach ($lines as $line) {
-                $line->movement()->create([
-                    'product_id' => $line->product_id,
-                    'quantity' => $deltas[$line->id],
-                    'posted_at' => $postedAt,
-                    'user_id' => $actor->id,
-                ]);
+                $this->assertPostableLine($line, $record->type, $fulfilled);
+                $deltas[$line->id] = $record->type === 'shipment' ? bcsub('0', $line->quantity, 3) : $line->quantity;
             }
+
+            $balances = $this->lockBalances($lines, $record->warehouse_id);
+            if ($record->type === 'opening') {
+                $this->assertOpeningAllowed($lines, $record->warehouse_id);
+            }
+            $this->updateBalances($lines, $record->warehouse_id, $deltas, $balances);
+            $this->writePosting($actor, $record, $lines, $deltas, now());
 
             if ($order !== null) {
                 $this->recordFulfillment($order, $orderLines, $fulfilled);
             }
 
-            $record->update([
-                'status' => 'posted',
-                'posted_at' => $postedAt,
-                'posted_by' => $actor->id,
-            ]);
-            if ($acceptance) {
-                $acceptance->update([
-                    'accepted_at' => $postedAt,
-                    'accepted_by' => $actor->id,
-                    'comparison' => $comparison,
-                ]);
-                AuditLog::record($actor, 'inventory.acceptance_completed', $acceptance, ['number' => $acceptance->number]);
-            }
-            AuditLog::record($actor, 'inventory.posted', $record, [
-                'number' => $record->number,
-                'type' => $record->type,
-            ]);
-
             return $record->setRelation('lines', $lines);
         }, 5);
+    }
 
-        if ($result instanceof ValidationException) {
-            throw $result;
+    private function assertActiveWarehouse(int $warehouseId): void
+    {
+        if (Warehouse::query()->whereKey($warehouseId)->where('is_active', true)->sharedLock()->first(['id']) === null) {
+            DocumentValues::fail('warehouse_id', '請指定已啟用的倉別。');
+        }
+    }
+
+    private function updateBalances(Collection $lines, int $warehouseId, array $deltas, ?Collection $balances = null): void
+    {
+        $balances ??= $this->lockBalances($lines, $warehouseId);
+
+        foreach ($this->calculateBalances($lines, $balances, $deltas) as $productId => $quantity) {
+            $balances[$productId]->update(['quantity' => $quantity]);
+        }
+    }
+
+    private function writePosting(User $actor, InventoryDocument $record, Collection $lines, array $deltas, Carbon $postedAt): void
+    {
+        foreach ($lines as $line) {
+            $line->movement()->create([
+                'product_id' => $line->product_id,
+                'warehouse_id' => $record->warehouse_id,
+                'quantity' => $deltas[$line->id],
+                'posted_at' => $postedAt,
+                'user_id' => $actor->id,
+            ]);
         }
 
-        return $result;
+        $record->update([
+            'status' => 'posted',
+            'posted_at' => $postedAt,
+            'posted_by' => $actor->id,
+        ]);
+        AuditLog::record($actor, 'inventory.posted', $record, [
+            'number' => $record->number,
+            'type' => $record->type,
+        ]);
     }
 
     public function reverse(User $actor, InventoryDocument $document, string $reason): InventoryDocument
     {
-        return DB::transaction(function () use ($actor, $document, $reason): InventoryDocument {
+        return $this->reverseDocument($actor, $document, $reason);
+    }
+
+    private function reverseDocument(User $actor, InventoryDocument $document, string $reason, bool $grouped = false): InventoryDocument
+    {
+        return DB::transaction(function () use ($actor, $document, $reason, $grouped): InventoryDocument {
             [$record, $order] = $this->lockDocumentAndOrder($document);
             Gate::forUser($actor)->authorize('reverse', $record);
+
+            if ($record->receipt_acceptance_id !== null && ! $grouped) {
+                DocumentValues::fail('document', '請從驗收單執行整張沖銷。');
+            }
 
             if ($record->status === 'reversed') {
                 $reversal = $record->reversal()->lockForUpdate()->firstOrFail();
@@ -327,7 +440,7 @@ final class InventoryWorkflow
             $reason = DocumentValues::reason($reason);
             $lines = $record->lines()->lockForUpdate()->get();
             $orderLines = $order === null ? collect() : $this->lockOrderLines($order);
-            $balances = $this->lockBalances($lines);
+            $balances = $this->lockBalances($lines, $record->warehouse_id);
             $movements = InventoryMovement::query()
                 ->whereIn('inventory_document_line_id', $lines->modelKeys())
                 ->orderBy('id')
@@ -335,7 +448,8 @@ final class InventoryWorkflow
                 ->get()
                 ->keyBy('inventory_document_line_id');
 
-            if ($movements->count() !== $lines->count()) {
+            if ($movements->count() !== $lines->count()
+                || $movements->contains(fn (InventoryMovement $movement): bool => $movement->warehouse_id !== $record->warehouse_id)) {
                 DocumentValues::fail('document', '原單庫存異動不完整，無法沖銷。');
             }
 
@@ -360,6 +474,7 @@ final class InventoryWorkflow
                 'status' => 'posted',
                 'document_date' => $postedAt->toDateString(),
                 'order_id' => $record->order_id,
+                'warehouse_id' => $record->warehouse_id,
                 'reason' => $reason,
                 'created_by' => $actor->id,
                 'posted_at' => $postedAt,
@@ -380,6 +495,7 @@ final class InventoryWorkflow
                 ]);
                 $reversalLine->movement()->create([
                     'product_id' => $line->product_id,
+                    'warehouse_id' => $record->warehouse_id,
                     'quantity' => $deltas[$line->id],
                     'posted_at' => $postedAt,
                     'user_id' => $actor->id,
@@ -468,7 +584,8 @@ final class InventoryWorkflow
             ]);
         }
 
-        $this->verifyFulfillment(collect($lines), $orderLines);
+        $pending = $order->type === 'purchase' ? $order->confirmedReceiptQuantities(lock: true)->all() : [];
+        $this->verifyFulfillment(collect($lines), $orderLines, $pending);
 
         return array_map(fn (InventoryDocumentLine $line): array => $line->getAttributes(), $lines);
     }
@@ -508,10 +625,8 @@ final class InventoryWorkflow
         return $lines;
     }
 
-    private function verifyFulfillment(Collection $lines, Collection $orderLines): array
+    private function verifyFulfillment(Collection $lines, Collection $orderLines, array $quantities = []): array
     {
-        $quantities = [];
-
         foreach ($lines as $index => $line) {
             $source = $orderLines->get($line->order_line_id);
 
@@ -522,7 +637,7 @@ final class InventoryWorkflow
             $quantity = bcadd($quantities[$source->id] ?? '0', $line->quantity, 3);
 
             if (bccomp($quantity, $source->remaining_quantity, 3) > 0) {
-                DocumentValues::fail("lines.{$index}.quantity", "品號 {$line->product_sku} 本單合計 {$quantity}，超過來源明細的未交量 {$source->remaining_quantity}。");
+                DocumentValues::fail("lines.{$index}.quantity", "品號 {$line->product_sku} 累計 {$quantity}，超過來源明細的未交量 {$source->remaining_quantity}。");
             }
 
             $quantities[$source->id] = $quantity;
@@ -544,17 +659,30 @@ final class InventoryWorkflow
         }
     }
 
-    private function lockBalances(Collection $lines): Collection
+    private function lockBalances(Collection $lines, int $warehouseId): Collection
     {
-        return StockBalance::query()
-            ->whereIn('product_id', $lines->pluck('product_id')->unique()->all())
+        $productIds = $lines->pluck('product_id')->unique()->sort()->values();
+        $query = StockBalance::query()
+            ->where('warehouse_id', $warehouseId)
+            ->whereIn('product_id', $productIds)
             ->orderBy('product_id')
-            ->lockForUpdate()
-            ->get()
-            ->keyBy('product_id');
+            ->lockForUpdate();
+        $balances = $query->get()->keyBy('product_id');
+        $missing = $productIds->diff($balances->keys());
+
+        if ($missing->isNotEmpty()) {
+            StockBalance::query()->insertOrIgnore($missing->map(fn (int $productId): array => [
+                'product_id' => $productId,
+                'warehouse_id' => $warehouseId,
+                'quantity' => '0.000',
+            ])->values()->all());
+            $balances = $query->get()->keyBy('product_id');
+        }
+
+        return $balances;
     }
 
-    private function assertOpeningAllowed(Collection $lines): void
+    private function assertOpeningAllowed(Collection $lines, int $warehouseId): void
     {
         $seen = [];
 
@@ -562,6 +690,7 @@ final class InventoryWorkflow
             $existing = DB::table('inventory_movements as original_movement')
                 ->leftJoin('inventory_movements as reversal_movement', 'reversal_movement.reversal_of_id', '=', 'original_movement.id')
                 ->where('original_movement.product_id', $line->product_id)
+                ->where('original_movement.warehouse_id', $warehouseId)
                 ->whereNull('original_movement.reversal_of_id')
                 ->whereNull('reversal_movement.id')
                 ->select('original_movement.id')

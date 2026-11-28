@@ -51,7 +51,7 @@ class InventoryDocumentPolicy
 
     public function postReceipt(User $user): bool
     {
-        return $user->hasRole('sales');
+        return $user->hasRole('purchasing');
     }
 
     public function confirmReceipt(User $user, InventoryDocument $document): bool

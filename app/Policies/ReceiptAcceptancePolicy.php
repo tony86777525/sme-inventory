@@ -9,7 +9,7 @@ class ReceiptAcceptancePolicy
 {
     public function viewAny(User $user): bool
     {
-        return $user->hasRole('sales', 'purchasing', 'manager');
+        return $user->hasRole('purchasing', 'manager');
     }
 
     public function view(User $user, ReceiptAcceptance $acceptance): bool
@@ -19,11 +19,11 @@ class ReceiptAcceptancePolicy
 
     public function create(User $user): bool
     {
-        return $user->hasRole('sales');
+        return $user->hasRole('purchasing');
     }
 
-    public function accept(User $user, ReceiptAcceptance $acceptance): bool
+    public function reverse(User $user, ReceiptAcceptance $acceptance): bool
     {
-        return $this->create($user);
+        return $user->hasRole('manager') && $acceptance->receipt_id === null;
     }
 }

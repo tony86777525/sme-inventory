@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Models\Customer;
 use App\Models\Product;
+use App\Models\ReceiptAcceptance;
 use App\Models\Role;
 use App\Models\Supplier;
 use App\Models\User;
@@ -51,11 +52,14 @@ class CreateDemoData extends Command
                 ['product_id' => $product->id, 'quantity' => '20', 'unit_price' => '75.50'],
             ]);
             $purchase = $orders->confirm($actor, $purchase);
-            $receipt = $inventory->saveDraft($actor, 'receipt', $today, [
-                ['order_line_id' => $purchase->lines->first()->id, 'quantity' => '8'],
-            ], $purchase);
-            $inventory->confirmReceipt($actor, $receipt);
-            $inventory->acceptReceipt($actor, $inventory->createAcceptance($actor, $receipt));
+            foreach (['8', '12'] as $quantity) {
+                $receipt = $inventory->saveDraft($actor, 'receipt', $today, [
+                    ['order_line_id' => $purchase->lines->first()->id, 'quantity' => $quantity],
+                ], $purchase);
+                $inventory->confirmReceipt($actor, $receipt);
+            }
+            $review = $inventory->previewPurchaseAcceptance($actor, $purchase);
+            $inventory->acceptPurchase($actor, $purchase, ReceiptAcceptance::comparisonFingerprint($review));
 
             $sale = $orders->saveDraft($actor, 'sales', $customer->id, $today, [
                 ['product_id' => $product->id, 'quantity' => '20', 'unit_price' => '120'],
@@ -70,7 +74,7 @@ class CreateDemoData extends Command
         }, attempts: 3);
 
         $this->components->info($created
-            ? '示範資料已建立。品號 DEMO-BOLT-001 現有 26 盒，待入庫 12 盒、待出貨 8 盒。'
+            ? '示範資料已建立。品號 DEMO-BOLT-001 現有 38 盒，採購已入庫 20 盒、待出貨 8 盒。'
             : '品號 DEMO-BOLT-001 已存在，保留目前資料。');
 
         return self::SUCCESS;

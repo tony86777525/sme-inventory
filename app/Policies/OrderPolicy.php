@@ -43,6 +43,16 @@ class OrderPolicy
         return $this->update($user, $order);
     }
 
+    public function reducePurchaseQuantities(User $user, Order $order): bool
+    {
+        return $order->type === 'purchase' && $user->hasRole('purchasing');
+    }
+
+    public function supplement(User $user, Order $order): bool
+    {
+        return $this->reducePurchaseQuantities($user, $order);
+    }
+
     public function void(User $user, Order $order): bool
     {
         return $this->update($user, $order);

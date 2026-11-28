@@ -4,15 +4,24 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Collection;
 
 class ReceiptAcceptance extends Model
 {
-    protected $fillable = ['number', 'receipt_id', 'created_by', 'accepted_by', 'accepted_at', 'comparison'];
+    protected $fillable = [
+        'number', 'receipt_id', 'order_id', 'created_by', 'accepted_by', 'accepted_at',
+        'comparison', 'review_fingerprint', 'reversed_at',
+    ];
 
     protected function casts(): array
     {
-        return ['accepted_at' => 'datetime', 'comparison' => 'array'];
+        return ['accepted_at' => 'datetime', 'reversed_at' => 'datetime', 'comparison' => 'array'];
+    }
+
+    public function order(): BelongsTo
+    {
+        return $this->belongsTo(Order::class);
     }
 
     public function receipt(): BelongsTo
@@ -20,29 +29,18 @@ class ReceiptAcceptance extends Model
         return $this->belongsTo(InventoryDocument::class, 'receipt_id');
     }
 
-    public function currentComparison(): array
+    public function receipts(): HasMany
     {
-        return self::compareLines($this->receipt->lines, $this->receipt->order->lines->keyBy('id'));
+        return $this->hasMany(InventoryDocument::class);
+    }
+
+    public function sourceReceipts(): Collection
+    {
+        return $this->receipt_id === null ? $this->receipts : collect([$this->receipt]);
     }
 
     public static function comparisonFingerprint(array $comparison): string
     {
         return hash('sha256', json_encode($comparison, JSON_THROW_ON_ERROR));
-    }
-
-    public static function compareLines(Collection $receiptLines, Collection $orderLines): array
-    {
-        return $receiptLines->map(function (InventoryDocumentLine $line) use ($orderLines): array {
-            $source = $orderLines->get($line->order_line_id);
-
-            return [
-                'product' => $line->product_sku.' '.$line->product_name,
-                'unit' => $line->unit,
-                'ordered' => $source?->quantity,
-                'processed' => $source?->processed_quantity,
-                'remaining' => $source?->remaining_quantity,
-                'received' => $line->quantity,
-            ];
-        })->values()->all();
     }
 }

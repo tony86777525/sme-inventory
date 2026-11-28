@@ -8,6 +8,7 @@ use App\Models\Order;
 use App\Models\Product;
 use App\Models\Supplier;
 use App\Models\User;
+use App\Models\Warehouse;
 use App\Policies\MasterDataPolicy;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\ServiceProvider;
@@ -25,6 +26,9 @@ class AppServiceProvider extends ServiceProvider
         $this->app->bind('policy.supplier', fn () => new MasterDataPolicy(
             ['purchasing', 'manager'], ['purchasing', 'manager'],
         ));
+        $this->app->bind('policy.warehouse', fn () => new MasterDataPolicy(
+            ['manager', 'warehouse', 'purchasing'], ['manager'],
+        ));
     }
 
     public function boot(): void
@@ -32,6 +36,7 @@ class AppServiceProvider extends ServiceProvider
         Gate::policy(Product::class, 'policy.product');
         Gate::policy(Customer::class, 'policy.customer');
         Gate::policy(Supplier::class, 'policy.supplier');
+        Gate::policy(Warehouse::class, 'policy.warehouse');
 
         Gate::define('viewPrices', function (User $user, Order|InventoryDocument|string|null $subject = null): bool {
             $type = is_object($subject) ? $subject->type : $subject;

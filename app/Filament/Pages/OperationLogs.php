@@ -43,12 +43,15 @@ class OperationLogs extends Page implements HasTable
                 TextColumn::make('action')->label('動作')->searchable()
                     ->formatStateUsing(fn (string $state): string => match ($state) {
                         'order.confirmed' => '確認訂單',
+                        'order.quantities_reduced' => '調減訂購量',
+                        'order.supplement_created' => '建立採購補單',
                         'order.closed' => '結清訂單',
                         'order.voided' => '作廢訂單',
                         'inventory.posted' => '單據過帳',
                         'inventory.receipt_confirmed' => '確認收料單',
                         'inventory.acceptance_created' => '建立驗收單',
                         'inventory.acceptance_completed' => '確認驗收入庫',
+                        'inventory.acceptance_reversed' => '沖銷整張驗收單',
                         'inventory.receipt_returned' => '收料單退回草稿',
                         'inventory.reversed' => '沖銷單據',
                         'inventory.voided' => '作廢庫存單據',

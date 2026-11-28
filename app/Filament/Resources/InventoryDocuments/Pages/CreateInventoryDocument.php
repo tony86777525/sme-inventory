@@ -8,13 +8,23 @@ use App\Models\InventoryDocument;
 use App\Services\InventoryWorkflow;
 use Filament\Notifications\Notification;
 use Filament\Resources\Pages\CreateRecord;
+use Livewire\Attributes\Locked;
 
 class CreateInventoryDocument extends CreateRecord
 {
     protected static string $resource = InventoryDocumentResource::class;
 
+    #[Locked]
+    public ?string $documentType = null;
+
     public function mount(): void
     {
+        $type = request()->query('type');
+        $options = InventoryDocumentResource::creatableTypes();
+        $this->documentType = is_string($type) && isset($options[$type])
+            ? $type
+            : (isset($options['receipt']) ? 'receipt' : null);
+
         parent::mount();
 
         $orderId = request()->query('order');
@@ -46,6 +56,7 @@ class CreateInventoryDocument extends CreateRecord
             $data['lines'],
             InventoryDocumentResource::findSourceOrder($data['type'], $data['order_id'] ?? null),
             $data['reason'] ?? null,
+            warehouseId: (int) $data['warehouse_id'],
         ), $this->data['lines'] ?? []);
     }
 

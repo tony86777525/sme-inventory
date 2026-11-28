@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\AuditLog;
 use App\Models\Customer;
+use App\Models\InventoryDocument;
 use App\Models\Order;
 use App\Models\OrderLine;
 use App\Models\Product;
@@ -17,10 +18,18 @@ use Illuminate\Support\Facades\Validator;
 final class OrderWorkflow
 {
     /**
-     * @param  array<array{product_id: int, quantity: string, unit_price: string}>  $lines
+     * @param  array<array{product_id: int, quantity: string, unit_price?: string}>  $lines
      */
-    public function saveDraft(User $actor, string $type, int $partyId, string $date, array $lines, ?Order $order = null): Order
-    {
+    public function saveDraft(
+        User $actor,
+        string $type,
+        int $partyId,
+        string $date,
+        array $lines,
+        ?Order $order = null,
+        ?Order $supplementOf = null,
+        ?string $supplementKind = null,
+    ): Order {
         $input = Validator::make(
             ['type' => $type, 'date' => $date, 'lines' => array_values($lines)],
             [
@@ -29,12 +38,13 @@ final class OrderWorkflow
                 'lines' => ['required', 'array', 'min:1'],
                 'lines.*.product_id' => ['required', 'integer', 'min:1'],
                 'lines.*.quantity' => ['required'],
-                'lines.*.unit_price' => ['required'],
+                'lines.*.unit_price' => ['nullable'],
             ],
         )->validate();
 
-        return DB::transaction(function () use ($actor, $type, $partyId, $date, $input, $order): Order {
+        return DB::transaction(function () use ($actor, $type, $partyId, $date, $input, $order, $supplementOf, $supplementKind): Order {
             $record = $order === null ? new Order : $this->lockOrder($order);
+            $source = null;
 
             if ($record->exists) {
                 Gate::forUser($actor)->authorize('update', $record);
@@ -44,6 +54,29 @@ final class OrderWorkflow
                 }
             } else {
                 Gate::forUser($actor)->authorize('create', [Order::class, $type]);
+            }
+
+            if ($supplementOf !== null) {
+                $source = $this->lockOrder($supplementOf);
+                Gate::forUser($actor)->authorize('supplement', $source);
+
+                if ($record->exists || $type !== 'purchase' || ! in_array($source->status, ['confirmed', 'fulfilled', 'closed'], true)) {
+                    DocumentValues::fail('order', '請從已確認的採購單建立補單。');
+                }
+
+                if (! in_array($supplementKind, [Order::PAID_SUPPLEMENT, Order::GIFT_SUPPLEMENT], true)) {
+                    DocumentValues::fail('kind', '請選擇補單類型。');
+                }
+
+                $record->fill([
+                    'supplement_of_id' => $source->id,
+                    'supplement_kind' => $supplementKind,
+                    'supplier_id' => $source->supplier_id,
+                ]);
+            }
+
+            if ($record->supplement_of_id !== null) {
+                $partyId = $record->supplier_id;
             }
 
             $party = $this->activeParty($type, $partyId);
@@ -58,7 +91,14 @@ final class OrderWorkflow
                 }
 
                 $quantity = DocumentValues::quantity($line['quantity'], "lines.{$index}.quantity");
-                $unitPrice = DocumentValues::price($line['unit_price'], "lines.{$index}.unit_price");
+                $unitPrice = $record->supplement_kind === Order::GIFT_SUPPLEMENT
+                    ? '0.0000'
+                    : DocumentValues::price($line['unit_price'] ?? null, "lines.{$index}.unit_price");
+
+                if ($record->supplement_kind === Order::PAID_SUPPLEMENT && bccomp($unitPrice, '0', 4) <= 0) {
+                    DocumentValues::fail("lines.{$index}.unit_price", '一般補單的單價須大於零。贈品請開立零元贈品補單。');
+                }
+
                 $lines[] = [
                     'product_id' => $product->id,
                     'product_sku' => $product->sku,
@@ -90,7 +130,82 @@ final class OrderWorkflow
             $record->lines()->delete();
             $record->lines()->createMany($lines);
 
+            if ($source !== null) {
+                AuditLog::record($actor, 'order.supplement_created', $record, [
+                    'number' => $record->number,
+                    'source_order' => $source->number,
+                    'kind' => $record->supplement_kind,
+                ]);
+            }
+
             return $record->load('lines');
+        }, 5);
+    }
+
+    /** @param array<int, string> $quantities */
+    public function reducePurchaseQuantities(User $actor, Order $order, array $quantities, string $reason): Order
+    {
+        return DB::transaction(function () use ($actor, $order, $quantities, $reason): Order {
+            $record = $this->lockOrder($order);
+            Gate::forUser($actor)->authorize('reducePurchaseQuantities', $record);
+
+            if ($record->status !== 'confirmed') {
+                DocumentValues::fail('order', '只有待履約的採購單可以調減訂購量。');
+            }
+
+            $reason = DocumentValues::reason($reason);
+            $lines = $record->lines()->lockForUpdate()->get()->keyBy('id');
+            $confirmed = $record->confirmedReceiptQuantities(lock: true);
+            $changes = [];
+
+            foreach ($quantities as $lineId => $input) {
+                $line = $lines->get($lineId);
+                if ($line === null) {
+                    DocumentValues::fail('order', '要調減的品項必須是此採購單的明細。');
+                }
+
+                $field = "quantities.{$lineId}";
+                $quantity = DocumentValues::quantity($input, $field, allowZero: true);
+                $received = bcadd($line->processed_quantity, $confirmed->get($lineId, '0.000'), 3);
+                if (bccomp($quantity, $line->quantity, 3) > 0 || bccomp($quantity, $received, 3) < 0) {
+                    DocumentValues::fail($field, "調減後數量須介於已入庫及待驗合計 {$received} 與目前訂購量 {$line->quantity} 之間。");
+                }
+
+                if ($quantity === $line->quantity) {
+                    continue;
+                }
+
+                $amount = DocumentValues::amount($quantity, $line->unit_price);
+                $changes[] = [
+                    'order_line_id' => $line->id,
+                    'product_sku' => $line->product_sku,
+                    'quantity_before' => $line->quantity,
+                    'quantity_after' => $quantity,
+                    'amount_before' => $line->amount,
+                    'amount_after' => $amount,
+                ];
+                $line->update(['quantity' => $quantity, 'amount' => $amount]);
+            }
+
+            if ($changes === []) {
+                DocumentValues::fail('order', '請至少調減一項訂購量。');
+            }
+
+            if (! $lines->contains(fn (OrderLine $line): bool => bccomp($line->quantity, '0', 3) > 0)) {
+                DocumentValues::fail('order', '整張採購單未收料且不再採購時，請作廢或結清訂單。');
+            }
+
+            if (! $lines->contains(fn (OrderLine $line): bool => bccomp($line->remaining_quantity, '0', 3) > 0)) {
+                $record->update(['status' => 'fulfilled']);
+            }
+
+            AuditLog::record($actor, 'order.quantities_reduced', $record, [
+                'number' => $record->number,
+                'reason' => $reason,
+                'lines' => $changes,
+            ]);
+
+            return $record->setRelation('lines', $lines->values());
         }, 5);
     }
 
@@ -139,6 +254,7 @@ final class OrderWorkflow
                 DocumentValues::fail('order', '只有尚有未交量的已確認訂單可以結清。');
             }
 
+            $this->assertNoPendingReceipts($record);
             $reason = DocumentValues::reason($reason);
             $lines = $record->lines()->lockForUpdate()->get();
             $closed = [];
@@ -178,6 +294,7 @@ final class OrderWorkflow
                 DocumentValues::fail('order', '只有草稿或尚無有效收出貨的訂單可以作廢。');
             }
 
+            $this->assertNoPendingReceipts($record);
             $reason = DocumentValues::reason($reason);
             $record->update([
                 'status' => 'void',
@@ -194,6 +311,18 @@ final class OrderWorkflow
     private function lockOrder(Order $order): Order
     {
         return Order::query()->lockForUpdate()->findOrFail($order->getKey());
+    }
+
+    private function assertNoPendingReceipts(Order $order): void
+    {
+        if ($order->type === 'purchase' && $order->inventoryDocuments()
+            ->where('type', 'receipt')
+            ->where('status', InventoryDocument::PENDING_POST)
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->first(['id']) !== null) {
+            DocumentValues::fail('order', '此採購單尚有待驗收的收料單。請先驗收入庫，或確認無須入庫後由倉管作廢收料單。');
+        }
     }
 
     private function activeParty(string $type, int $partyId): Customer|Supplier

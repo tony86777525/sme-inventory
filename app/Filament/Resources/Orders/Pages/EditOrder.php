@@ -32,7 +32,7 @@ class EditOrder extends EditRecord
         return WorkflowForm::save(fn (): Order => app(OrderWorkflow::class)->saveDraft(
             auth()->user(),
             $record->type,
-            (int) $data['party_id'],
+            (int) ($data['party_id'] ?? $record->supplier_id),
             $data['order_date'],
             $data['lines'],
             $record,

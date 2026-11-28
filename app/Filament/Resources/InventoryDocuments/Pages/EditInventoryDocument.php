@@ -38,6 +38,7 @@ class EditInventoryDocument extends EditRecord
             $record->order,
             $data['reason'] ?? null,
             $record,
+            warehouseId: (int) $data['warehouse_id'],
         ), $this->data['lines'] ?? []);
     }
 

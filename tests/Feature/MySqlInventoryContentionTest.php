@@ -7,11 +7,14 @@ use App\Models\InventoryDocument;
 use App\Models\InventoryMovement;
 use App\Models\Order;
 use App\Models\Product;
+use App\Models\ReceiptAcceptance;
 use App\Models\Role;
 use App\Models\StockBalance;
+use App\Models\Supplier;
 use App\Models\User;
 use App\Services\InventoryWorkflow;
 use App\Services\OrderWorkflow;
+use Closure;
 use Database\Seeders\RoleSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabaseState;
 use Illuminate\Support\Facades\DB;
@@ -35,7 +38,7 @@ class MySqlInventoryContentionTest extends TestCase
                 'stock', 10, ['posted', '品號 RACE-A 庫存不足，目前可用庫存 3.000。'], '3.000',
             ],
             'two documents competing for the same order' => [
-                'order', 30, ['posted', '品號 RACE-A 本單合計 7.000，超過來源明細的未交量 3.000。'], '23.000',
+                'order', 30, ['posted', '品號 RACE-A 累計 7.000，超過來源明細的未交量 3.000。'], '23.000',
             ],
         ];
     }
@@ -47,19 +50,7 @@ class MySqlInventoryContentionTest extends TestCase
         array $expected,
         string $remainingStock,
     ): void {
-        if (config('database.default') !== 'mysql') {
-            $this->markTestSkipped('MySQL is required to verify row locks.');
-        }
-
-        $this->assertTrue(function_exists('pcntl_fork'), 'Run the concurrency suite in the project PHP container.');
-        $this->assertTrue(app()->environment('testing'));
-        $this->assertStringEndsWith('_test', DB::connection()->getDatabaseName(), 'MySQL tests rebuild the dedicated test database.');
-        $this->artisan('migrate:fresh', ['--force' => true])->assertSuccessful();
-        $this->beforeApplicationDestroyed(function (): void {
-            $this->artisan('migrate:rollback', ['--force' => true])->assertSuccessful();
-            RefreshDatabaseState::$migrated = false;
-        });
-        $this->seed(RoleSeeder::class);
+        $this->prepareDatabase();
 
         $manager = $this->actor('manager');
         $warehouse = $this->actor('warehouse');
@@ -81,7 +72,11 @@ class MySqlInventoryContentionTest extends TestCase
         $secondDocument = $shared === 'document' ? $firstDocument : $this->shipment($warehouse, $secondOrder);
 
         $lockedRow = $shared === 'stock' ? $product->stockBalance()->firstOrFail() : $firstOrder;
-        $outcomes = $this->postConcurrently($warehouse->id, [$firstDocument->id, $secondDocument->id], $lockedRow);
+        $warehouseId = $warehouse->id;
+        $jobs = array_map(fn (int $id): Closure => fn (): string => app(InventoryWorkflow::class)->post(
+            User::findOrFail($warehouseId), InventoryDocument::findOrFail($id),
+        )->status, [$firstDocument->id, $secondDocument->id]);
+        $outcomes = $this->runConcurrently($jobs, $lockedRow);
         sort($outcomes);
 
         $this->assertSame($expected, $outcomes);
@@ -95,24 +90,83 @@ class MySqlInventoryContentionTest extends TestCase
         }
     }
 
-    private function postConcurrently(int $actorId, array $documentIds, Order|StockBalance $lockedRow): array
+    public function test_acceptance_retries_and_conflicting_receipt_serialize_by_purchase_order(): void
+    {
+        $this->prepareDatabase(rollback: false);
+        $buyer = $this->actor('purchasing');
+        $warehouse = $this->actor('warehouse');
+        $product = Product::create(['sku' => 'RACE-P', 'name' => '同時驗收測試', 'unit' => '件']);
+        $supplier = Supplier::create(['name' => '測試供應商']);
+        $orders = app(OrderWorkflow::class);
+        $inventory = app(InventoryWorkflow::class);
+        $order = $orders->confirm($buyer, $orders->saveDraft($buyer, 'purchase', $supplier->id, self::DOCUMENT_DATE, [
+            ['product_id' => $product->id, 'quantity' => '10', 'unit_price' => '5'],
+        ]));
+        $lineId = $order->lines->sole()->id;
+        $saveReceipt = fn (string $quantity): InventoryDocument => $inventory->saveDraft(
+            $warehouse, 'receipt', self::DOCUMENT_DATE, [['order_line_id' => $lineId, 'quantity' => $quantity]], $order,
+        );
+        $first = $saveReceipt('4');
+        $second = $saveReceipt('6');
+        $competing = $saveReceipt('1');
+        $inventory->confirmReceipt($warehouse, $first);
+        $inventory->confirmReceipt($warehouse, $second);
+        $review = ReceiptAcceptance::comparisonFingerprint($inventory->previewPurchaseAcceptance($buyer, $order));
+
+        $accept = fn (): string => app(InventoryWorkflow::class)->acceptPurchase(
+            User::findOrFail($buyer->id), Order::findOrFail($order->id), $review,
+        )->number;
+        $confirm = fn (): string => app(InventoryWorkflow::class)->confirmReceipt(
+            User::findOrFail($warehouse->id), InventoryDocument::findOrFail($competing->id),
+        )->status;
+        [$accepted, $retried, $rejected] = $this->runConcurrently([$accept, $accept, $confirm], $order);
+
+        $this->assertStringStartsWith('AC-', $accepted);
+        $this->assertSame($accepted, $retried);
+        $this->assertMatchesRegularExpression('/超過來源明細的未交量|尚有未交量/', $rejected);
+        $this->assertSame('draft', $competing->fresh()->status);
+        $this->assertSame('10.000', $product->stockBalance()->firstOrFail()->quantity);
+        $this->assertSame('fulfilled', $order->fresh()->status);
+        $this->assertDatabaseCount('receipt_acceptances', 1);
+        $this->assertDatabaseCount('inventory_movements', 2);
+    }
+
+    private function prepareDatabase(bool $rollback = true): void
+    {
+        if (config('database.default') !== 'mysql') {
+            $this->markTestSkipped('MySQL is required to verify row locks.');
+        }
+
+        $this->assertTrue(function_exists('pcntl_fork'), 'Run the concurrency suite in the project PHP container.');
+        $this->assertTrue(app()->environment('testing'));
+        $this->assertStringEndsWith('_test', DB::connection()->getDatabaseName(), 'MySQL tests rebuild the dedicated test database.');
+        $this->artisan('migrate:fresh', ['--force' => true])->assertSuccessful();
+        $this->beforeApplicationDestroyed(function () use ($rollback): void {
+            $this->artisan($rollback ? 'migrate:rollback' : 'db:wipe', ['--force' => true])->assertSuccessful();
+            RefreshDatabaseState::$migrated = false;
+        });
+        $this->seed(RoleSeeder::class);
+
+    }
+
+    private function runConcurrently(array $jobs, Order|StockBalance $lockedRow): array
     {
         // Each worker opens its own MySQL connection after the fork.
         DB::disconnect();
         $channels = [];
         $children = [];
 
-        foreach ($documentIds as $id) {
+        foreach ($jobs as $job) {
             $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
             if ($pair === false) {
                 throw new RuntimeException('Unable to open worker sockets.');
             }
 
-            $channels[] = [$id, ...$pair];
+            $channels[] = [$job, ...$pair];
         }
 
         try {
-            foreach ($channels as $index => [$documentId, $parentSocket, $workerSocket]) {
+            foreach ($channels as $index => [$job, $parentSocket, $workerSocket]) {
                 $pid = pcntl_fork();
 
                 if ($pid === -1) {
@@ -128,7 +182,7 @@ class MySqlInventoryContentionTest extends TestCase
                         }
                     }
 
-                    $this->postInWorker($actorId, $documentId, $workerSocket);
+                    $this->runInWorker($job, $workerSocket);
                 }
 
                 $children[] = $pid;
@@ -172,11 +226,9 @@ class MySqlInventoryContentionTest extends TestCase
         }
     }
 
-    private function postInWorker(int $actorId, int $documentId, $socket): never
+    private function runInWorker(Closure $job, $socket): never
     {
         try {
-            $actor = User::findOrFail($actorId);
-            $document = InventoryDocument::findOrFail($documentId);
             fwrite($socket, "ready\n");
 
             if (fgets($socket) !== "post\n") {
@@ -184,8 +236,7 @@ class MySqlInventoryContentionTest extends TestCase
             }
 
             fwrite($socket, "posting\n");
-            $result = app(InventoryWorkflow::class)->post($actor, $document);
-            fwrite($socket, $result->status."\n");
+            fwrite($socket, $job()."\n");
         } catch (ValidationException $exception) {
             fwrite($socket, $exception->getMessage()."\n");
         } catch (Throwable $exception) {

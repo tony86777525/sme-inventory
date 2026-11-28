@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Validation\ValidationException;
 
@@ -25,7 +26,7 @@ class Product extends Model
                 return false;
             }
 
-            $this->stockBalance()->create(['quantity' => '0.000']);
+            $this->stockBalances()->create(['warehouse_id' => Warehouse::defaultId(), 'quantity' => '0.000']);
 
             return true;
         });
@@ -53,6 +54,11 @@ class Product extends Model
 
     public function stockBalance(): HasOne
     {
-        return $this->hasOne(StockBalance::class);
+        return $this->hasOne(StockBalance::class)->where('warehouse_id', Warehouse::defaultId());
+    }
+
+    public function stockBalances(): HasMany
+    {
+        return $this->hasMany(StockBalance::class);
     }
 }

@@ -9,11 +9,7 @@ class StockBalance extends Model
 {
     public $timestamps = false;
 
-    public $incrementing = false;
-
-    protected $primaryKey = 'product_id';
-
-    protected $fillable = ['product_id', 'quantity'];
+    protected $fillable = ['product_id', 'warehouse_id', 'quantity'];
 
     protected function casts(): array
     {
@@ -23,5 +19,10 @@ class StockBalance extends Model
     public function product(): BelongsTo
     {
         return $this->belongsTo(Product::class);
+    }
+
+    public function warehouse(): BelongsTo
+    {
+        return $this->belongsTo(Warehouse::class);
     }
 }

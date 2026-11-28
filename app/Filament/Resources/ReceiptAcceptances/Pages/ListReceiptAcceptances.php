@@ -3,10 +3,9 @@
 namespace App\Filament\Resources\ReceiptAcceptances\Pages;
 
 use App\Filament\Resources\ReceiptAcceptances\ReceiptAcceptanceResource;
-use App\Filament\Resources\WorkflowForm;
 use App\Models\InventoryDocument;
+use App\Models\Order;
 use App\Models\ReceiptAcceptance;
-use App\Services\InventoryWorkflow;
 use Filament\Actions\Action;
 use Filament\Forms\Components\Select;
 use Filament\Resources\Pages\ListRecords;
@@ -22,42 +21,32 @@ class ListReceiptAcceptances extends ListRecords
         return [
             Action::make('createAcceptance')
                 ->label('新增驗收單')
+                ->modalSubmitActionLabel('核對收料')
                 ->authorize(fn (): bool => Gate::allows('create', ReceiptAcceptance::class))
                 ->schema([
-                    Select::make('receipt_id')
-                        ->label('待過帳收料單')
+                    Select::make('order_id')
+                        ->label('採購單')
                         ->searchable()
-                        ->options(fn (): array => $this->receiptOptions())
-                        ->getSearchResultsUsing(fn (string $search): array => $this->receiptOptions($search))
-                        ->getOptionLabelUsing(fn ($value): ?string => $this->receiptOptions(receiptId: $value)[$value] ?? null)
+                        ->options(fn (): array => $this->orderOptions())
+                        ->getSearchResultsUsing(fn (string $search): array => $this->orderOptions($search))
+                        ->getOptionLabelUsing(fn ($value): ?string => $this->orderOptions(orderId: $value)[$value] ?? null)
                         ->required(),
                 ])
-                ->action(function (Action $action, array $data): void {
-                    $receipt = InventoryDocument::query()->findOrFail($data['receipt_id']);
-                    $acceptance = WorkflowForm::run($action, '已建立驗收單', fn () => app(InventoryWorkflow::class)->createAcceptance(
-                        auth()->user(), $receipt,
-                    ));
-                    $this->redirect(ReceiptAcceptanceResource::getUrl('view', ['record' => $acceptance]));
-                }),
+                ->action(fn (array $data) => $this->redirect(ReceiptAcceptanceResource::getUrl('review', ['order' => $data['order_id']]))),
         ];
     }
 
-    private function receiptOptions(string $search = '', int|string|null $receiptId = null): array
+    private function orderOptions(string $search = '', int|string|null $orderId = null): array
     {
         Gate::authorize('create', ReceiptAcceptance::class);
 
-        return InventoryDocument::query()->with('order')
-            ->where('type', 'receipt')
-            ->where('status', InventoryDocument::PENDING_POST)
-            ->whereDoesntHave('acceptance')
-            ->whereRelation('order', 'status', 'confirmed')
-            ->when($receiptId !== null, fn (Builder $query) => $query->whereKey($receiptId))
+        return Order::query()->where('type', 'purchase')->where('status', 'confirmed')
+            ->whereHas('inventoryDocuments', fn (Builder $query) => $query->where('type', 'receipt')
+                ->where('status', InventoryDocument::PENDING_POST))
+            ->when($orderId !== null, fn (Builder $query) => $query->whereKey($orderId))
             ->when($search !== '', fn (Builder $query) => $query->where(fn (Builder $query) => $query
-                ->whereLike('number', "%{$search}%")
-                ->orWhereHas('order', fn (Builder $order) => $order->whereLike('number', "%{$search}%"))))
-            ->latest('id')->limit(30)->get()
-            ->mapWithKeys(fn (InventoryDocument $receipt): array => [
-                $receipt->id => $receipt->number.' / '.$receipt->order->number,
-            ])->all();
+                ->whereLike('number', "%{$search}%")->orWhereLike('party_name', "%{$search}%")))
+            ->latest('id')->limit(30)->get(['id', 'number', 'party_name'])
+            ->mapWithKeys(fn (Order $order): array => [$order->id => $order->number.' / '.$order->party_name])->all();
     }
 }

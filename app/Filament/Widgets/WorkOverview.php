@@ -34,14 +34,14 @@ class WorkOverview extends StatsOverviewWidget
         }
 
         if (Gate::allows('postReceipt', InventoryDocument::class)) {
-            $stats[] = Stat::make('待過帳收料單', InventoryDocument::query()
-                ->where('type', 'receipt')->where('status', InventoryDocument::PENDING_POST)->count())
+            $stats[] = Stat::make('待驗收採購單', InventoryDocument::query()
+                ->where('type', 'receipt')->where('status', InventoryDocument::PENDING_POST)->distinct()->count('order_id'))
                 ->icon(Heroicon::OutlinedClipboardDocumentCheck)
                 ->url(ReceiptAcceptanceResource::getUrl('index'));
         }
 
         if (Gate::allows('viewStockReports')) {
-            $stats[] = Stat::make('庫存品號', StockBalance::query()->count())
+            $stats[] = Stat::make('庫存品號', StockBalance::query()->distinct()->count('product_id'))
                 ->icon(Heroicon::OutlinedArchiveBox)
                 ->url(InventoryReports::getUrl());
         }

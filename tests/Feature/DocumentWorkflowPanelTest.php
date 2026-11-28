@@ -4,12 +4,13 @@ namespace Tests\Feature;
 
 use App\Filament\Resources\InventoryDocuments\InventoryDocumentResource;
 use App\Filament\Resources\InventoryDocuments\Pages\CreateInventoryDocument;
+use App\Filament\Resources\InventoryDocuments\Pages\ListInventoryDocuments;
 use App\Filament\Resources\InventoryDocuments\Pages\ViewInventoryDocument;
 use App\Filament\Resources\Orders\OrderResource;
 use App\Filament\Resources\Orders\Pages\CreateOrder;
 use App\Filament\Resources\Orders\Pages\ViewOrder;
 use App\Filament\Resources\ReceiptAcceptances\Pages\ListReceiptAcceptances;
-use App\Filament\Resources\ReceiptAcceptances\Pages\ViewReceiptAcceptance;
+use App\Filament\Resources\ReceiptAcceptances\Pages\ReviewReceiptAcceptance;
 use App\Filament\Resources\ReceiptAcceptances\ReceiptAcceptanceResource;
 use App\Filament\Widgets\WorkOverview;
 use App\Models\Customer;
@@ -22,6 +23,7 @@ use App\Models\User;
 use App\Services\InventoryWorkflow;
 use App\Services\OrderWorkflow;
 use Filament\Facades\Filament;
+use Filament\Forms\Components\Select;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Livewire\Livewire;
 use Tests\TestCase;
@@ -49,18 +51,21 @@ class DocumentWorkflowPanelTest extends TestCase
         $this->actingAs($purchaser);
         $purchase = $this->confirmOrder('purchase', $supplier->id, $product);
 
-        Livewire::test(ListReceiptAcceptances::class)->assertActionHidden('createAcceptance');
         $this->actingAs($warehouse);
-        $receipt = $this->postFromOrder('receipt', $purchase, '7.000', $sales);
+        Livewire::test(CreateInventoryDocument::class)
+            ->assertFormSet(['type' => 'receipt'])
+            ->assertFormFieldExists('type', fn (Select $field): bool => $field->getOptions() === InventoryDocumentResource::TYPES
+                && $field->getEnabledOptions() === ['receipt' => '收料單']);
+        $receipt = $this->postFromOrder('receipt', $purchase, '7.000', $purchaser);
         $this->actingAs($warehouse);
 
-        $this->assertSame('7.000', $product->stockBalance()->firstOrFail()->quantity);
-        $this->assertSame('3.000', $purchase->lines()->firstOrFail()->remaining_quantity);
+        $this->assertSame('10.000', $product->stockBalance()->firstOrFail()->quantity);
+        $this->assertSame('0.000', $purchase->lines()->firstOrFail()->remaining_quantity);
         $this->get(OrderResource::getUrl('view', ['record' => $purchase]))
             ->assertOk()
-            ->assertSee('部分履約')
+            ->assertSee('已履約')
             ->assertSee($receipt->number)
-            ->assertSee('3.000')
+            ->assertSee('0.000')
             ->assertDontSee('未稅單價')
             ->assertDontSee('9876.5432');
         $this->get(InventoryDocumentResource::getUrl('view', ['record' => $receipt]))
@@ -70,6 +75,9 @@ class DocumentWorkflowPanelTest extends TestCase
         $this->get(OrderResource::getUrl('create'))->assertForbidden();
 
         $this->actingAs($sales);
+        $this->get(ReceiptAcceptanceResource::getUrl('index'))->assertForbidden();
+        Livewire::withoutLazyLoading()->test(WorkOverview::class)
+            ->assertDontSee('待驗收採購單');
         $sale = $this->confirmOrder('sales', $customer->id, $product);
         $this->get(OrderResource::getUrl('view', ['record' => $purchase]))->assertNotFound();
         $this->get(InventoryDocumentResource::getUrl('view', ['record' => $receipt]))->assertNotFound();
@@ -81,12 +89,26 @@ class DocumentWorkflowPanelTest extends TestCase
         $this->actingAs($warehouse);
         $shipment = $this->postFromOrder('shipment', $sale, '4.000');
 
-        $this->assertSame('3.000', $product->stockBalance()->firstOrFail()->quantity);
+        $this->assertSame('6.000', $product->stockBalance()->firstOrFail()->quantity);
         $this->assertSame('6.000', $sale->lines()->firstOrFail()->remaining_quantity);
         $this->get(OrderResource::getUrl('view', ['record' => $sale]))
             ->assertOk()
             ->assertSee($shipment->number)
             ->assertDontSee('9876.5432');
+    }
+
+    public function test_manager_can_open_stock_forms_with_the_corresponding_type_selected(): void
+    {
+        $this->actingAs($this->account('manager'));
+
+        foreach (['createOpening' => 'opening', 'createAdjustment' => 'adjustment'] as $action => $type) {
+            Livewire::test(ListInventoryDocuments::class)
+                ->assertActionVisible($action)
+                ->assertActionHasUrl($action, InventoryDocumentResource::getUrl('create', ['type' => $type]));
+            Livewire::withQueryParams(['type' => $type])->test(CreateInventoryDocument::class)
+                ->assertFormSet(['type' => $type])
+                ->assertFormFieldExists('type', fn (Select $field): bool => array_keys($field->getEnabledOptions()) === [$type]);
+        }
     }
 
     public function test_order_party_search_checks_the_role_for_the_current_type(): void
@@ -103,7 +125,7 @@ class DocumentWorkflowPanelTest extends TestCase
             ->assertReturned([]);
     }
 
-    public function test_closed_purchase_order_receipts_can_be_returned_and_voided_through_the_panel(): void
+    public function test_purchase_with_confirmed_receipts_must_void_them_before_closing_through_the_panel(): void
     {
         $buyer = $this->account('purchasing');
         $warehouse = $this->account('warehouse');
@@ -124,21 +146,16 @@ class DocumentWorkflowPanelTest extends TestCase
         ], $order);
         $inventory->confirmReceipt($warehouse, $receipt);
         $inventory->confirmReceipt($warehouse, $second);
-        $sales = $this->account('sales');
-        $acceptance = $inventory->createAcceptance($sales, $receipt);
-        $orders->close($manager, $order, '取消剩餘採購');
+        $this->actingAs($manager);
+        Livewire::test(ViewOrder::class, ['record' => $order->id])
+            ->callAction('close', data: ['reason' => '取消剩餘採購'])
+            ->assertNotified('無法完成作業');
+        $this->assertSame('confirmed', $order->fresh()->status);
 
-        $this->actingAs($sales);
-        $receiptUrl = ReceiptAcceptanceResource::getUrl('view', ['record' => $acceptance]);
-        Livewire::test(ViewReceiptAcceptance::class, ['record' => $acceptance->id])
-            ->callAction('accept')
-            ->assertNotified('無法完成作業')
-            ->assertRedirect($receiptUrl);
         $this->actingAs($warehouse);
         Livewire::test(ViewInventoryDocument::class, ['record' => $receipt->id])
-            ->assertSee('草稿')
+            ->assertSee('待驗收')
             ->assertActionHidden('post');
-        $this->assertSame('draft', $receipt->fresh()->status);
 
         foreach ([$receipt, $second] as $document) {
             Livewire::test(ViewInventoryDocument::class, ['record' => $document->id])
@@ -148,6 +165,11 @@ class DocumentWorkflowPanelTest extends TestCase
                 ->assertOk()->assertSee('已作廢');
             $this->assertSame('void', $document->fresh()->status);
         }
+        $this->actingAs($manager);
+        Livewire::test(ViewOrder::class, ['record' => $order->id])
+            ->callAction('close', data: ['reason' => '取消剩餘採購'])
+            ->assertHasNoActionErrors();
+        $this->assertSame('closed', $order->fresh()->status);
     }
 
     public function test_order_quantity_is_validated_before_it_can_be_rounded(): void
@@ -193,7 +215,7 @@ class DocumentWorkflowPanelTest extends TestCase
         return $order;
     }
 
-    private function postFromOrder(string $type, Order $order, string $quantity, ?User $sales = null): InventoryDocument
+    private function postFromOrder(string $type, Order $order, string $quantity, ?User $purchaser = null): InventoryDocument
     {
         $orderLine = $order->lines()->sole();
 
@@ -215,7 +237,7 @@ class DocumentWorkflowPanelTest extends TestCase
         $this->assertSame('draft', $document->status);
         $this->assertSame($quantity, $document->lines()->sole()->quantity);
 
-        if ($sales) {
+        if ($purchaser) {
             Livewire::test(ViewInventoryDocument::class, ['record' => $document->getRouteKey()])
                 ->assertActionHidden('post')
                 ->callAction('confirmReceipt')
@@ -225,21 +247,37 @@ class DocumentWorkflowPanelTest extends TestCase
                 ->assertActionHidden('post')
                 ->assertActionHidden('edit')
                 ->assertActionDoesNotExist('createAcceptance');
-            $this->actingAs($sales);
+            $this->actingAs($purchaser);
             Livewire::withoutLazyLoading()->test(WorkOverview::class)
-                ->assertSee('待過帳收料單');
+                ->assertSee('待驗收採購單');
+            $reviewUrl = ReceiptAcceptanceResource::getUrl('review', ['order' => $order->id]);
             Livewire::test(ListReceiptAcceptances::class)
                 ->assertActionVisible('createAcceptance')
-                ->callAction('createAcceptance', data: ['receipt_id' => $document->id])
-                ->assertRedirect();
-            $acceptance = $document->acceptance()->sole();
-            Livewire::test(ViewReceiptAcceptance::class, ['record' => $acceptance->id])
-                ->assertSee('入庫前未交量')
-                ->assertSee('本次實收量')
-                ->assertSee('7.000')
+                ->callAction('createAcceptance', data: ['order_id' => $order->id])
+                ->assertRedirect($reviewUrl);
+            Livewire::test(ReviewReceiptAcceptance::class, ['order' => $order->id])
+                ->assertSee('尚未收到量')
+                ->assertSee('3.000')
+                ->assertActionDisabled('accept');
+
+            $inventory = app(InventoryWorkflow::class);
+            $warehouse = User::findOrFail($document->created_by);
+            $lastBatch = $inventory->saveDraft($warehouse, 'receipt', '2026-11-26', [
+                ['order_line_id' => $orderLine->id, 'quantity' => '3.000'],
+            ], $order);
+            $inventory->confirmReceipt($warehouse, $lastBatch);
+            Livewire::test(ReviewReceiptAcceptance::class, ['order' => $order->id])
+                ->assertSee($lastBatch->number)
+                ->assertSee('預設倉')
                 ->callAction('accept')
                 ->assertRedirect();
-            $this->assertNotNull($acceptance->fresh()->accepted_at);
+
+            $acceptance = $document->refresh()->acceptance()->sole();
+            $this->get(ReceiptAcceptanceResource::getUrl('view', ['record' => $acceptance]))
+                ->assertOk()
+                ->assertSee('已驗收入庫')
+                ->assertSee($document->number)
+                ->assertSee($lastBatch->number);
 
             return $document->refresh();
         }

@@ -25,11 +25,11 @@ final class DocumentValues
         return $prefix.'-'.Str::ulid();
     }
 
-    public static function quantity(mixed $value, string $field, bool $signed = false): string
+    public static function quantity(mixed $value, string $field, bool $signed = false, bool $allowZero = false): string
     {
         $quantity = self::decimal($value, $field, 12, 3, $signed);
 
-        if (bccomp($quantity, '0', 3) === 0) {
+        if (! $allowZero && bccomp($quantity, '0', 3) === 0) {
             self::fail($field, $signed ? '調整數量不能為零。' : '數量須大於零。');
         }
 

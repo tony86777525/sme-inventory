@@ -2,10 +2,11 @@
 
 namespace App\Filament\Resources\ReceiptAcceptances;
 
-use App\Filament\Resources\InventoryDocuments\InventoryDocumentResource;
 use App\Filament\Resources\Orders\OrderResource;
 use App\Filament\Resources\ReceiptAcceptances\Pages\ListReceiptAcceptances;
+use App\Filament\Resources\ReceiptAcceptances\Pages\ReviewReceiptAcceptance;
 use App\Filament\Resources\ReceiptAcceptances\Pages\ViewReceiptAcceptance;
+use App\Models\InventoryDocument;
 use App\Models\ReceiptAcceptance;
 use BackedEnum;
 use Filament\Actions\ViewAction;
@@ -36,22 +37,18 @@ class ReceiptAcceptanceResource extends Resource
     public static function status(ReceiptAcceptance $record): string
     {
         return match (true) {
-            $record->receipt->status === 'reversed' => '入庫已沖銷',
+            $record->reversed_at !== null || $record->receipt?->status === 'reversed' => '入庫已沖銷',
             $record->accepted_at !== null => '已驗收入庫',
-            $record->receipt->status === 'void' => '收料單已作廢',
-            $record->receipt->order->status !== 'confirmed' => '來源訂單已停止履約',
-            $record->receipt->readyToPost() => '待驗收',
-            default => '待倉管確認',
+            default => '舊制未完成',
         };
     }
 
     public static function table(Table $table): Table
     {
-        return $table->modifyQueryUsing(fn ($query) => $query->with('receipt.order'))
+        return $table->modifyQueryUsing(fn ($query) => $query->with(['order', 'receipt']))
             ->columns([
                 TextColumn::make('number')->label('驗收單號')->searchable(),
-                TextColumn::make('receipt.number')->label('收料單號')->searchable(),
-                TextColumn::make('receipt.order.number')->label('採購單號')->searchable(),
+                TextColumn::make('order.number')->label('採購單號')->searchable(),
                 TextColumn::make('status')->label('狀態')->state(fn (ReceiptAcceptance $record): string => self::status($record)),
                 TextColumn::make('accepted_at')->label('入庫時間')->dateTime('Y-m-d H:i'),
             ])
@@ -64,25 +61,34 @@ class ReceiptAcceptanceResource extends Resource
         return $schema->components([
             Section::make('來源單據')->columns(['sm' => 2, 'lg' => 4])->columnSpanFull()->schema([
                 TextEntry::make('number')->label('驗收單號'),
-                TextEntry::make('receipt.number')->label('收料單號')
-                    ->url(fn (ReceiptAcceptance $record): ?string => Gate::allows('view', $record->receipt)
-                        ? InventoryDocumentResource::getUrl('view', ['record' => $record->receipt]) : null),
-                TextEntry::make('receipt.order.number')->label('採購單號')
-                    ->url(fn (ReceiptAcceptance $record): ?string => Gate::allows('view', $record->receipt->order)
-                        ? OrderResource::getUrl('view', ['record' => $record->receipt->order]) : null),
+                TextEntry::make('order.number')->label('採購單號')
+                    ->url(fn (ReceiptAcceptance $record): ?string => $record->order && Gate::allows('view', $record->order)
+                        ? OrderResource::getUrl('view', ['record' => $record->order]) : null),
                 TextEntry::make('status')->label('狀態')->state(fn (ReceiptAcceptance $record): string => self::status($record)),
-                TextEntry::make('accepted_at')->label('入庫時間')->dateTime('Y-m-d H:i')
-                    ->visible(fn (ReceiptAcceptance $record): bool => $record->accepted_at !== null),
+                TextEntry::make('accepted_at')->label('入庫時間')->dateTime('Y-m-d H:i'),
             ]),
-            RepeatableEntry::make('comparison')->label('數量比對')
-                ->state(fn (ReceiptAcceptance $record): array => $record->comparison ?? $record->currentComparison())
+            RepeatableEntry::make('batches')->label('收料批次與倉別')
+                ->state(fn (ReceiptAcceptance $record): array => $record->comparison['receipts'] ?? $record->sourceReceipts()
+                    ->map(fn (InventoryDocument $receipt): array => [
+                        'number' => $receipt->number,
+                        'warehouse' => $receipt->warehouse->name,
+                    ])->all())
+                ->columns(2)->columnSpanFull()->schema([
+                    TextEntry::make('number')->label('收料單號'),
+                    TextEntry::make('warehouse')->label('入庫倉'),
+                ]),
+            RepeatableEntry::make('comparison')->label('驗收時的數量比對')
+                ->state(fn (ReceiptAcceptance $record): array => $record->comparison['items'] ?? $record->comparison ?? [])
                 ->columns(['sm' => 3, 'lg' => 6])->columnSpanFull()->schema([
                     TextEntry::make('product')->label('品號與品名'),
                     TextEntry::make('unit')->label('單位'),
-                    TextEntry::make('ordered')->label('採購量'),
-                    TextEntry::make('processed')->label('已入庫量'),
-                    TextEntry::make('remaining')->label('入庫前未交量'),
-                    TextEntry::make('received')->label('本次實收量'),
+                    TextEntry::make('ordered')->label('訂購量'),
+                    TextEntry::make('processed')->label('先前已入庫量'),
+                    TextEntry::make('received')->label('本次驗收量'),
+                    TextEntry::make('outstanding')->label('尚未收到量')
+                        ->visible(fn (ReceiptAcceptance $record): bool => $record->receipt_id === null),
+                    TextEntry::make('remaining')->label('入庫前未交量')
+                        ->visible(fn (ReceiptAcceptance $record): bool => $record->receipt_id !== null),
                 ]),
         ]);
     }
@@ -91,6 +97,7 @@ class ReceiptAcceptanceResource extends Resource
     {
         return [
             'index' => ListReceiptAcceptances::route('/'),
+            'review' => ReviewReceiptAcceptance::route('/review/{order}'),
             'view' => ViewReceiptAcceptance::route('/{record}'),
         ];
     }

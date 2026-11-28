@@ -58,6 +58,11 @@ class OrderResource extends Resource
         'void' => '已作廢',
     ];
 
+    public const SUPPLEMENT_LABELS = [
+        Order::PAID_SUPPLEMENT => '一般補單',
+        Order::GIFT_SUPPLEMENT => '零元贈品補單',
+    ];
+
     public static function getNavigationItems(): array
     {
         if (! static::canViewAny()) {
@@ -128,6 +133,7 @@ class OrderResource extends Resource
                         ->all())
                     ->getOptionLabelUsing(fn ($value, Get $get, ?Order $record): ?string => static::parties($get('type'), $record)
                         ->whereKey($value)->value('name'))
+                    ->disabled(fn (?Order $record): bool => $record?->supplement_of_id !== null)
                     ->required(),
                 DatePicker::make('order_date')->label('單據日期')->default(today())->required(),
             ]),
@@ -141,7 +147,10 @@ class OrderResource extends Resource
                 ->schema([
                     WorkflowForm::product()->required(),
                     WorkflowForm::decimal('quantity', 0.001)->label('訂購量')->minValue(0.001)->required(),
-                    WorkflowForm::decimal('unit_price', 0.0001)->label('未稅單價')->minValue(0)->required(),
+                    WorkflowForm::decimal('unit_price', 0.0001)->label('未稅單價')
+                        ->minValue(fn (?Order $record): float => $record?->supplement_kind === Order::PAID_SUPPLEMENT ? 0.0001 : 0)
+                        ->disabled(fn (?Order $record): bool => $record?->supplement_kind === Order::GIFT_SUPPLEMENT)
+                        ->required(fn (?Order $record): bool => $record?->supplement_kind !== Order::GIFT_SUPPLEMENT),
                 ])
                 ->addActionLabel('新增品項')
                 ->reorderable(false)
@@ -196,6 +205,14 @@ class OrderResource extends Resource
                         : self::STATUS_LABELS[$state])
                     ->color(fn (string $state): string => static::statusColor($state)),
                 TextEntry::make('party_name')->label('往來對象'),
+                TextEntry::make('supplement_kind')->label('補單類型')
+                    ->formatStateUsing(fn (string $state): string => self::SUPPLEMENT_LABELS[$state])
+                    ->visible(fn (Order $record): bool => $record->supplement_kind !== null),
+                TextEntry::make('supplementOf.number')->label('原採購單')
+                    ->visible(fn (Order $record): bool => $record->supplement_of_id !== null)
+                    ->url(fn (Order $record): ?string => $record->supplementOf && Gate::allows('view', $record->supplementOf)
+                        ? static::getUrl('view', ['record' => $record->supplementOf])
+                        : null),
                 TextEntry::make('order_date')->label('單據日期')->date('Y-m-d'),
                 TextEntry::make('total_amount')->label('未稅合計')->suffix(' 元')
                     ->visible(fn (Order $record): bool => Gate::allows('viewPrices', $record)),
@@ -213,19 +230,40 @@ class OrderResource extends Resource
             RepeatableEntry::make('lines')
                 ->label('品項與履約')
                 ->columns(['sm' => 3, 'lg' => 5])
-                ->schema(fn (Order $record): array => [
-                    TextEntry::make('product_sku')->label('品號'),
-                    TextEntry::make('product_name')->label('品名'),
-                    TextEntry::make('unit')->label('單位'),
-                    TextEntry::make('quantity')->label('訂購量'),
-                    TextEntry::make('processed_quantity')->label('已處理量'),
-                    TextEntry::make('remaining_quantity')->label('未交量'),
-                    TextEntry::make('closed_quantity')->label('結清量')
-                        ->visible($record->status === 'closed'),
-                    TextEntry::make('unit_price')->label('未稅單價')
-                        ->visible(Gate::allows('viewPrices', $record)),
-                    TextEntry::make('amount')->label('未稅金額')->suffix(' 元')
-                        ->visible(Gate::allows('viewPrices', $record)),
+                ->schema(function (Order $record): array {
+                    $purchase = $record->type === 'purchase';
+                    $confirmed = $purchase ? $record->confirmedReceiptQuantities() : collect();
+
+                    return [
+                        TextEntry::make('product_sku')->label('品號'),
+                        TextEntry::make('product_name')->label('品名'),
+                        TextEntry::make('unit')->label('單位'),
+                        TextEntry::make('quantity')->label('訂購量'),
+                        TextEntry::make('processed_quantity')->label($purchase ? '已入庫量' : '已處理量'),
+                        TextEntry::make('confirmed_receipt_quantity')->label('已收待驗量')->visible($purchase)
+                            ->state(fn (OrderLine $record): string => $confirmed->get($record->id, '0.000')),
+                        TextEntry::make('remaining_quantity')->label($purchase ? '尚未收到量' : '未交量')
+                            ->state(fn (OrderLine $record): string => max('0.000', bcsub($record->remaining_quantity, $confirmed->get($record->id, '0.000'), 3))),
+                        TextEntry::make('closed_quantity')->label('結清量')
+                            ->visible($record->status === 'closed'),
+                        TextEntry::make('unit_price')->label('未稅單價')
+                            ->visible(Gate::allows('viewPrices', $record)),
+                        TextEntry::make('amount')->label('未稅金額')->suffix(' 元')
+                            ->visible(Gate::allows('viewPrices', $record)),
+                    ];
+                })
+                ->columnSpanFull(),
+            RepeatableEntry::make('supplements')
+                ->label('相關補單')
+                ->visible(fn (Order $record): bool => $record->type === 'purchase' && $record->supplements()->exists())
+                ->columns(['sm' => 3])
+                ->schema([
+                    TextEntry::make('number')->label('單號')
+                        ->url(fn (Order $record): ?string => Gate::allows('view', $record) ? static::getUrl('view', ['record' => $record]) : null),
+                    TextEntry::make('supplement_kind')->label('補單類型')
+                        ->formatStateUsing(fn (string $state): string => self::SUPPLEMENT_LABELS[$state]),
+                    TextEntry::make('status')->label('狀態')
+                        ->formatStateUsing(fn (string $state): string => self::STATUS_LABELS[$state]),
                 ])
                 ->columnSpanFull(),
             RepeatableEntry::make('inventoryDocuments')
