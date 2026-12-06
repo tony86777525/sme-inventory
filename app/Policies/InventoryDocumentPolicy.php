@@ -9,14 +9,13 @@ class InventoryDocumentPolicy
 {
     public function viewAny(User $user): bool
     {
-        return $user->hasRole('warehouse', 'manager', 'purchasing', 'sales');
+        return $user->hasRole('warehouse', 'manager', 'purchasing');
     }
 
     public function viewType(User $user, string $type): bool
     {
         return match ($type) {
             'receipt' => $user->hasRole('warehouse', 'manager', 'purchasing'),
-            'shipment' => $user->hasRole('warehouse', 'manager', 'sales'),
             'opening', 'adjustment', 'reversal' => $user->hasRole('warehouse', 'manager'),
             default => false,
         };
@@ -30,7 +29,7 @@ class InventoryDocumentPolicy
     public function create(User $user, ?string $type = null): bool
     {
         return match ($type) {
-            'receipt', 'shipment' => $user->hasRole('warehouse'),
+            'receipt' => $user->hasRole('warehouse'),
             'opening', 'adjustment' => $user->hasRole('manager'),
             null => $user->hasRole('warehouse', 'manager'),
             default => false,

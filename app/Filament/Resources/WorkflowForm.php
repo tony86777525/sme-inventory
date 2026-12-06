@@ -27,19 +27,24 @@ final class WorkflowForm
 
     public static function product(bool $activeOnly = true): Select
     {
+        $options = fn (?string $search = null): array => Product::query()
+            ->when($activeOnly, fn (Builder $query) => $query->where('is_active', true))
+            ->when(filled($search), fn (Builder $query) => $query->where(fn (Builder $query) => $query
+                ->whereLike('sku', "%{$search}%")
+                ->orWhereLike('name', "%{$search}%")))
+            ->orderBy('sku')
+            ->limit(30)
+            ->get(['id', 'sku', 'name'])
+            ->mapWithKeys(fn (Product $product): array => [$product->id => "{$product->sku} {$product->name}"])
+            ->all();
+
         return Select::make('product_id')
             ->label('品號與品名')
             ->searchable()
-            ->getSearchResultsUsing(fn (string $search): array => Product::query()
-                ->when($activeOnly, fn (Builder $query) => $query->where('is_active', true))
-                ->where(fn (Builder $query) => $query
-                    ->whereLike('sku', "%{$search}%")
-                    ->orWhereLike('name', "%{$search}%"))
-                ->orderBy('sku')
-                ->limit(30)
-                ->get(['id', 'sku', 'name'])
-                ->mapWithKeys(fn (Product $product): array => [$product->id => "{$product->sku} {$product->name}"])
-                ->all())
+            ->preload()
+            ->dynamicOptions(false)
+            ->options(fn (): array => $options())
+            ->getSearchResultsUsing($options)
             ->getOptionLabelUsing(function ($value): ?string {
                 $product = Product::query()->find($value, ['id', 'sku', 'name']);
 
@@ -79,7 +84,7 @@ final class WorkflowForm
         try {
             return $operation();
         } catch (ValidationException $exception) {
-            self::notifyError('無法儲存草稿', $exception);
+            self::notifyError('無法儲存單據', $exception);
 
             $errors = [];
             $lineKeys = array_keys($rawLines);

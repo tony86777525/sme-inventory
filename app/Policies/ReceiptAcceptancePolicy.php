@@ -24,6 +24,6 @@ class ReceiptAcceptancePolicy
 
     public function reverse(User $user, ReceiptAcceptance $acceptance): bool
     {
-        return $user->hasRole('manager') && $acceptance->receipt_id === null;
+        return $user->hasRole('manager');
     }
 }

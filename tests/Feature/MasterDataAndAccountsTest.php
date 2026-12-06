@@ -76,22 +76,22 @@ class MasterDataAndAccountsTest extends TestCase
     {
         $administrator = $this->userWithRoles('admin');
         $this->actingAs($administrator);
-        $sales = $this->role('sales');
+        $issuer = $this->role('material_issuer');
         $warehouse = $this->role('warehouse');
 
         Livewire::test(ManageUsers::class)
             ->callAction('create', data: [
                 'name' => '張小玉',
-                'email' => 'sales@example.test',
+                'email' => 'issuer@example.test',
                 'password' => 'initial-test-password',
-                'role_ids' => [$sales->id],
+                'role_ids' => [$issuer->id],
                 'is_active' => true,
             ])
             ->assertHasNoFormErrors();
 
-        $account = User::query()->where('email', 'sales@example.test')->sole();
+        $account = User::query()->where('email', 'issuer@example.test')->sole();
         $this->assertTrue(Hash::check('initial-test-password', $account->password));
-        $this->assertSame(['sales'], $account->roles()->pluck('key')->all());
+        $this->assertSame(['material_issuer'], $account->roles()->pluck('key')->all());
 
         Livewire::test(ManageUsers::class)
             ->callAction(TestAction::make('edit')->table($account), data: [
@@ -108,7 +108,7 @@ class MasterDataAndAccountsTest extends TestCase
         $audit = AuditLog::query()->where('auditable_type', User::class)->where('auditable_id', $account->id);
         $this->assertSame($administrator->id, (clone $audit)->where('action', 'user.created')->sole()->user_id);
         $roleChange = (clone $audit)->where('action', 'user.roles_changed')->latest('id')->firstOrFail()->data;
-        $this->assertSame(['sales'], $roleChange['before']);
+        $this->assertSame(['material_issuer'], $roleChange['before']);
         $this->assertSame(['warehouse'], $roleChange['after']);
         $statusChange = (clone $audit)->where('action', 'user.status_changed')->sole()->data;
         $this->assertTrue($statusChange['before']);
@@ -177,11 +177,11 @@ class MasterDataAndAccountsTest extends TestCase
     public function test_administrator_cannot_remove_their_own_administrative_role(): void
     {
         $administrator = $this->userWithRoles('admin');
-        $sales = $this->role('sales');
+        $issuer = $this->role('material_issuer');
         $this->actingAs($administrator);
 
         Livewire::test(ManageUsers::class)
-            ->callAction(TestAction::make('edit')->table($administrator), data: ['role_ids' => [$sales->id]])
+            ->callAction(TestAction::make('edit')->table($administrator), data: ['role_ids' => [$issuer->id]])
             ->assertHasFormErrors(['role_ids']);
 
         $this->assertSame(['admin'], $administrator->roles()->pluck('key')->all());

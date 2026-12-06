@@ -5,6 +5,8 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class OrderLine extends Model
 {
@@ -34,6 +36,23 @@ class OrderLine extends Model
     public function product(): BelongsTo
     {
         return $this->belongsTo(Product::class);
+    }
+
+    public function receiptLines(): HasMany
+    {
+        return $this->hasMany(InventoryDocumentLine::class);
+    }
+
+    public function supplementReceiptLine(): HasOne
+    {
+        return $this->hasOne(InventoryDocumentLine::class, 'supplement_order_line_id');
+    }
+
+    protected function giftQuantity(): Attribute
+    {
+        return Attribute::get(fn (): string => bcadd('0', (string) ReceiptAcceptanceLine::query()
+            ->where('order_line_id', $this->id)->where('handling', 'gift')
+            ->whereHas('acceptance', fn ($q) => $q->whereNull('reversed_at'))->sum('quantity'), 3));
     }
 
     protected function remainingQuantity(): Attribute

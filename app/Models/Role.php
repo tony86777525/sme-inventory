@@ -12,7 +12,7 @@ class Role extends Model
     public const LABELS = [
         'admin' => '系統管理員',
         'purchasing' => '採購',
-        'sales' => '業務',
+        'material_issuer' => '領料',
         'warehouse' => '倉管',
         'manager' => '主管',
     ];

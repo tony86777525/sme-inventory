@@ -37,7 +37,7 @@ class WarehouseMigrationTest extends TestCase
                 'name' => '匯入管理員', 'email' => 'legacy@example.test', 'password' => 'unused',
             ]);
             $productId = DB::table('products')->insertGetId([
-                'sku' => 'LEGACY', 'name' => '原有商品', 'unit' => '箱',
+                'sku' => 'LEGACY', 'name' => '原有子件', 'unit' => '箱',
             ]);
             $documentId = DB::table('inventory_documents')->insertGetId([
                 'number' => 'LEGACY-OPEN', 'type' => 'opening', 'status' => 'posted',
@@ -45,7 +45,7 @@ class WarehouseMigrationTest extends TestCase
             ]);
             $lineId = DB::table('inventory_document_lines')->insertGetId([
                 'inventory_document_id' => $documentId, 'product_id' => $productId,
-                'product_sku' => 'LEGACY', 'product_name' => '原有商品', 'unit' => '箱', 'quantity' => '7.125',
+                'product_sku' => 'LEGACY', 'product_name' => '原有子件', 'unit' => '箱', 'quantity' => '7.125',
             ]);
             $movementId = DB::table('inventory_movements')->insertGetId([
                 'inventory_document_line_id' => $lineId, 'product_id' => $productId, 'quantity' => '7.125',

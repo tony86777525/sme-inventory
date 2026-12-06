@@ -19,7 +19,7 @@ class EditOrder extends EditRecord
         /** @var Order $order */
         $order = $this->getRecord();
 
-        $data['party_id'] = $order->customer_id ?? $order->supplier_id;
+        $data['party_id'] = $order->supplier_id;
         $data['lines'] = $order->lines->map(fn (OrderLine $line): array => $line->only(
             ['product_id', 'quantity', 'unit_price'],
         ))->all();

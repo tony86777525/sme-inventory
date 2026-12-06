@@ -12,6 +12,6 @@ class ManageProducts extends ManageRecords
 
     protected function getHeaderActions(): array
     {
-        return [CreateAction::make()->label('新增商品')];
+        return [CreateAction::make()->label('新增子件')];
     }
 }

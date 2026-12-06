@@ -2,16 +2,15 @@
 
 namespace Tests\Feature;
 
-use App\Models\Customer;
 use App\Models\InventoryDocument;
 use App\Models\InventoryMovement;
 use App\Models\Order;
 use App\Models\Product;
-use App\Models\ReceiptAcceptance;
 use App\Models\Role;
 use App\Models\StockBalance;
 use App\Models\Supplier;
 use App\Models\User;
+use App\Models\Warehouse;
 use App\Services\InventoryWorkflow;
 use App\Services\OrderWorkflow;
 use Closure;
@@ -19,7 +18,6 @@ use Database\Seeders\RoleSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabaseState;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
-use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use RuntimeException;
 use Tests\TestCase;
@@ -30,108 +28,102 @@ class MySqlInventoryContentionTest extends TestCase
 {
     private const DOCUMENT_DATE = '2026-11-25';
 
-    public static function cases(): array
+    public function test_two_buyers_cannot_post_the_same_receipt_line_even_with_different_warehouses(): void
     {
-        return [
-            'same document retried' => ['document', 10, ['posted', 'posted'], '3.000'],
-            'different orders competing for stock' => [
-                'stock', 10, ['posted', '品號 RACE-A 庫存不足，目前可用庫存 3.000。'], '3.000',
-            ],
-            'two documents competing for the same order' => [
-                'order', 30, ['posted', '品號 RACE-A 累計 7.000，超過來源明細的未交量 3.000。'], '23.000',
-            ],
-        ];
-    }
-
-    #[DataProvider('cases')]
-    public function test_concurrent_shipments_serialize_by_the_shared_row(
-        string $shared,
-        int $openingQuantity,
-        array $expected,
-        string $remainingStock,
-    ): void {
         $this->prepareDatabase();
-
-        $manager = $this->actor('manager');
-        $warehouse = $this->actor('warehouse');
-        $seller = $this->actor('sales');
-        $product = Product::create(['sku' => 'RACE-A', 'name' => '併發測試品號', 'unit' => '件']);
-        $customer = Customer::create(['name' => '測試客戶']);
-        $inventory = app(InventoryWorkflow::class);
-        $opening = $inventory->saveDraft(
-            $manager,
-            'opening',
-            self::DOCUMENT_DATE,
-            [['product_id' => $product->id, 'quantity' => (string) $openingQuantity]],
-        );
-        $inventory->post($manager, $opening);
-
-        $firstOrder = $this->confirmedOrder($seller, $product, $customer);
-        $secondOrder = $shared === 'stock' ? $this->confirmedOrder($seller, $product, $customer) : $firstOrder;
-        $firstDocument = $this->shipment($warehouse, $firstOrder);
-        $secondDocument = $shared === 'document' ? $firstDocument : $this->shipment($warehouse, $secondOrder);
-
-        $lockedRow = $shared === 'stock' ? $product->stockBalance()->firstOrFail() : $firstOrder;
-        $warehouseId = $warehouse->id;
-        $jobs = array_map(fn (int $id): Closure => fn (): string => app(InventoryWorkflow::class)->post(
-            User::findOrFail($warehouseId), InventoryDocument::findOrFail($id),
-        )->status, [$firstDocument->id, $secondDocument->id]);
-        $outcomes = $this->runConcurrently($jobs, $lockedRow);
-        sort($outcomes);
-
-        $this->assertSame($expected, $outcomes);
-        $this->assertSame($remainingStock, $product->stockBalance()->firstOrFail()->quantity);
-        $this->assertSame(1, InventoryDocument::query()->where('type', 'shipment')->where('status', 'posted')->count());
-        $this->assertSame($shared === 'document' ? 0 : 1, InventoryDocument::query()->where('type', 'shipment')->where('status', 'draft')->count());
-        $this->assertSame(2, InventoryMovement::query()->count());
-
-        if ($shared !== 'stock') {
-            $this->assertSame('3.000', $firstOrder->lines()->firstOrFail()->remaining_quantity);
-        }
-    }
-
-    public function test_acceptance_retries_and_conflicting_receipt_serialize_by_purchase_order(): void
-    {
-        $this->prepareDatabase(rollback: false);
         $buyer = $this->actor('purchasing');
         $warehouse = $this->actor('warehouse');
         $product = Product::create(['sku' => 'RACE-P', 'name' => '同時驗收測試', 'unit' => '件']);
         $supplier = Supplier::create(['name' => '測試供應商']);
-        $orders = app(OrderWorkflow::class);
-        $inventory = app(InventoryWorkflow::class);
-        $order = $orders->confirm($buyer, $orders->saveDraft($buyer, 'purchase', $supplier->id, self::DOCUMENT_DATE, [
+        $order = app(OrderWorkflow::class)->saveDraft($buyer, 'purchase', $supplier->id, self::DOCUMENT_DATE, [
             ['product_id' => $product->id, 'quantity' => '10', 'unit_price' => '5'],
-        ]));
-        $lineId = $order->lines->sole()->id;
-        $saveReceipt = fn (string $quantity): InventoryDocument => $inventory->saveDraft(
-            $warehouse, 'receipt', self::DOCUMENT_DATE, [['order_line_id' => $lineId, 'quantity' => $quantity]], $order,
-        );
-        $first = $saveReceipt('4');
-        $second = $saveReceipt('6');
-        $competing = $saveReceipt('1');
-        $inventory->confirmReceipt($warehouse, $first);
-        $inventory->confirmReceipt($warehouse, $second);
-        $review = ReceiptAcceptance::comparisonFingerprint($inventory->previewPurchaseAcceptance($buyer, $order));
+        ]);
+        $inventory = app(InventoryWorkflow::class);
+        $receipt = $inventory->saveDraft($warehouse, 'receipt', self::DOCUMENT_DATE, [
+            ['order_line_id' => $order->lines()->sole()->id, 'quantity' => '7'],
+        ], $order);
+        $inventory->confirmReceipt($warehouse, $receipt);
+        $receiptLine = $receipt->lines()->sole();
+        $branch = Warehouse::create(['code' => 'BRANCH', 'name' => '分倉']);
+        $jobs = array_map(fn (int $warehouseId): Closure => fn (): string => app(InventoryWorkflow::class)->acceptPurchase(
+            User::findOrFail($buyer->id), Order::findOrFail($order->id),
+            [['receipt_line_id' => $receiptLine->id, 'handling' => 'normal', 'warehouse_id' => $warehouseId]],
+        )->number, [Warehouse::defaultId(), $branch->id]);
 
-        $accept = fn (): string => app(InventoryWorkflow::class)->acceptPurchase(
-            User::findOrFail($buyer->id), Order::findOrFail($order->id), $review,
-        )->number;
-        $confirm = fn (): string => app(InventoryWorkflow::class)->confirmReceipt(
-            User::findOrFail($warehouse->id), InventoryDocument::findOrFail($competing->id),
-        )->status;
-        [$accepted, $retried, $rejected] = $this->runConcurrently([$accept, $accept, $confirm], $order);
-
-        $this->assertStringStartsWith('AC-', $accepted);
-        $this->assertSame($accepted, $retried);
-        $this->assertMatchesRegularExpression('/超過來源明細的未交量|尚有未交量/', $rejected);
-        $this->assertSame('draft', $competing->fresh()->status);
-        $this->assertSame('10.000', $product->stockBalance()->firstOrFail()->quantity);
-        $this->assertSame('fulfilled', $order->fresh()->status);
-        $this->assertDatabaseCount('receipt_acceptances', 1);
-        $this->assertDatabaseCount('inventory_movements', 2);
+        $results = $this->runConcurrently($jobs, $order);
+        $this->assertCount(1, array_filter($results, fn (string $result): bool => str_starts_with($result, 'AC-')), implode(' / ', $results));
+        $this->assertCount(1, array_filter($results, fn (string $result): bool => str_starts_with($result, 'validation:')), implode(' / ', $results));
+        $this->assertDatabaseCount('receipt_acceptance_lines', 1);
+        $this->assertDatabaseCount('inventory_movements', 1);
+        $this->assertSame('7.000', InventoryMovement::query()->sole()->quantity);
+        $this->assertSame('7.000', $order->lines()->sole()->processed_quantity);
+        $this->assertSame('processed', $receiptLine->fresh()->processing_status);
     }
 
-    private function prepareDatabase(bool $rollback = true): void
+    public function test_concurrent_receipt_confirmations_cannot_reserve_more_than_the_order_quantity(): void
+    {
+        $this->prepareDatabase();
+        $buyer = $this->actor('purchasing');
+        $warehouse = $this->actor('warehouse');
+        $product = Product::create(['sku' => 'RACE-RECEIPT', 'name' => '同時收料測試', 'unit' => '件']);
+        $supplier = Supplier::create(['name' => '測試供應商']);
+        $order = app(OrderWorkflow::class)->saveDraft($buyer, 'purchase', $supplier->id, self::DOCUMENT_DATE, [
+            ['product_id' => $product->id, 'quantity' => '100', 'unit_price' => '5'],
+        ]);
+        $inventory = app(InventoryWorkflow::class);
+        $drafts = [];
+        foreach (range(1, 2) as $index) {
+            $drafts[] = $inventory->saveDraft($warehouse, 'receipt', self::DOCUMENT_DATE, [
+                ['order_line_id' => $order->lines()->sole()->id, 'quantity' => '60'],
+            ], $order);
+        }
+        $jobs = array_map(fn (InventoryDocument $receipt): Closure => fn (): string => app(InventoryWorkflow::class)->confirmReceipt(
+            User::findOrFail($warehouse->id), InventoryDocument::findOrFail($receipt->id),
+        )->status, $drafts);
+        $results = $this->runConcurrently($jobs, $order);
+
+        $this->assertCount(1, array_filter($results, fn (string $result): bool => $result === InventoryDocument::PENDING_POST), implode(' / ', $results));
+        $this->assertCount(1, array_filter($results, fn (string $result): bool => str_starts_with($result, 'validation:') && str_contains($result, '40.000')), implode(' / ', $results));
+        $this->assertSame('60.000', $order->confirmedReceiptQuantities()->sole());
+        $this->assertDatabaseCount('inventory_movements', 0);
+        $this->assertSame(1, InventoryDocument::where('status', 'draft')->count());
+        $this->assertSame(2, InventoryDocument::find($drafts[0]->id)->lines()->count() + InventoryDocument::find($drafts[1]->id)->lines()->count());
+    }
+
+    public function test_concurrent_acceptances_create_only_one_supplement_and_one_physical_posting(): void
+    {
+        $this->prepareDatabase();
+        $buyer = $this->actor('purchasing');
+        $receiver = $this->actor('warehouse');
+        $product = Product::create(['sku' => 'RACE-SUP', 'name' => '同時補單子件', 'unit' => '件']);
+        $supplier = Supplier::create(['name' => '補單供應商']);
+        $order = app(OrderWorkflow::class)->saveDraft($buyer, 'purchase', $supplier->id, self::DOCUMENT_DATE, [
+            ['product_id' => $product->id, 'quantity' => '100', 'unit_price' => '5'],
+        ]);
+        $workflow = app(InventoryWorkflow::class);
+        $receipt = $workflow->confirmReceipt($receiver, $workflow->saveDraft($receiver, 'receipt', self::DOCUMENT_DATE, [
+            ['order_line_id' => $order->lines()->sole()->id, 'quantity' => '10', 'suggested_handling' => 'gift'],
+        ], $order));
+        $lineId = $receipt->lines()->sole()->id;
+        $warehouseId = Warehouse::defaultId();
+        $jobs = array_map(fn (): Closure => fn (): string => app(InventoryWorkflow::class)->acceptPurchase(
+            User::findOrFail($buyer->id), Order::findOrFail($order->id),
+            [['receipt_line_id' => $lineId, 'handling' => 'defer', 'warehouse_id' => $warehouseId]],
+        )->number, [1, 2]);
+
+        $results = $this->runConcurrently($jobs, $order);
+        $this->assertCount(1, array_filter($results, fn (string $result): bool => str_starts_with($result, 'AC-')), implode(' / ', $results));
+        $this->assertCount(1, array_filter($results, fn (string $result): bool => str_starts_with($result, 'validation:')), implode(' / ', $results));
+        $this->assertDatabaseCount('orders', 2);
+        $this->assertDatabaseCount('receipt_acceptances', 2);
+        $this->assertDatabaseCount('receipt_acceptance_lines', 2);
+        $this->assertDatabaseCount('inventory_movements', 1);
+        $this->assertSame('10.000', $product->stockBalance()->sole()->quantity);
+        $this->assertSame('fulfilled', $order->supplements()->sole()->status);
+        $this->assertSame('processed', $receipt->lines()->sole()->processing_status);
+    }
+
+    private function prepareDatabase(): void
     {
         if (config('database.default') !== 'mysql') {
             $this->markTestSkipped('MySQL is required to verify row locks.');
@@ -141,8 +133,8 @@ class MySqlInventoryContentionTest extends TestCase
         $this->assertTrue(app()->environment('testing'));
         $this->assertStringEndsWith('_test', DB::connection()->getDatabaseName(), 'MySQL tests rebuild the dedicated test database.');
         $this->artisan('migrate:fresh', ['--force' => true])->assertSuccessful();
-        $this->beforeApplicationDestroyed(function () use ($rollback): void {
-            $this->artisan($rollback ? 'migrate:rollback' : 'db:wipe', ['--force' => true])->assertSuccessful();
+        $this->beforeApplicationDestroyed(function (): void {
+            $this->artisan('db:wipe', ['--force' => true])->assertSuccessful();
             RefreshDatabaseState::$migrated = false;
         });
         $this->seed(RoleSeeder::class);
@@ -238,7 +230,7 @@ class MySqlInventoryContentionTest extends TestCase
             fwrite($socket, "posting\n");
             fwrite($socket, $job()."\n");
         } catch (ValidationException $exception) {
-            fwrite($socket, $exception->getMessage()."\n");
+            fwrite($socket, 'validation:'.$exception->getMessage()."\n");
         } catch (Throwable $exception) {
             fwrite($socket, $exception::class.': '.$exception->getMessage()."\n");
         } finally {
@@ -265,26 +257,5 @@ class MySqlInventoryContentionTest extends TestCase
         $actor->roles()->attach(Role::where('key', $role)->firstOrFail());
 
         return $actor->refresh();
-    }
-
-    private function confirmedOrder(User $seller, Product $product, Customer $customer): Order
-    {
-        $orders = app(OrderWorkflow::class);
-        $order = $orders->saveDraft($seller, 'sales', $customer->id, self::DOCUMENT_DATE, [
-            ['product_id' => $product->id, 'quantity' => '10', 'unit_price' => '5'],
-        ]);
-
-        return $orders->confirm($seller, $order);
-    }
-
-    private function shipment(User $warehouse, Order $order): InventoryDocument
-    {
-        return app(InventoryWorkflow::class)->saveDraft(
-            $warehouse,
-            'shipment',
-            self::DOCUMENT_DATE,
-            [['order_line_id' => $order->lines->first()->id, 'quantity' => '7']],
-            $order,
-        );
     }
 }

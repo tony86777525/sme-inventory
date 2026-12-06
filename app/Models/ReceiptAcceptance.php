@@ -10,13 +10,13 @@ use Illuminate\Support\Collection;
 class ReceiptAcceptance extends Model
 {
     protected $fillable = [
-        'number', 'receipt_id', 'order_id', 'created_by', 'accepted_by', 'accepted_at',
-        'comparison', 'review_fingerprint', 'reversed_at',
+        'number', 'order_id', 'created_by', 'accepted_by', 'accepted_at',
+        'reversed_at',
     ];
 
     protected function casts(): array
     {
-        return ['accepted_at' => 'datetime', 'reversed_at' => 'datetime', 'comparison' => 'array'];
+        return ['accepted_at' => 'datetime', 'reversed_at' => 'datetime'];
     }
 
     public function order(): BelongsTo
@@ -24,23 +24,14 @@ class ReceiptAcceptance extends Model
         return $this->belongsTo(Order::class);
     }
 
-    public function receipt(): BelongsTo
+    public function lines(): HasMany
     {
-        return $this->belongsTo(InventoryDocument::class, 'receipt_id');
-    }
-
-    public function receipts(): HasMany
-    {
-        return $this->hasMany(InventoryDocument::class);
+        return $this->hasMany(ReceiptAcceptanceLine::class)->orderBy('id');
     }
 
     public function sourceReceipts(): Collection
     {
-        return $this->receipt_id === null ? $this->receipts : collect([$this->receipt]);
-    }
-
-    public static function comparisonFingerprint(array $comparison): string
-    {
-        return hash('sha256', json_encode($comparison, JSON_THROW_ON_ERROR));
+        return $this->loadMissing('lines.receiptLine.document')->lines
+            ->map(fn (ReceiptAcceptanceLine $line) => $line->receiptLine->document)->unique('id')->values();
     }
 }

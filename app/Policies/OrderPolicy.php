@@ -9,12 +9,12 @@ class OrderPolicy
 {
     public function viewAny(User $user): bool
     {
-        return $user->hasRole('manager', 'warehouse', 'purchasing', 'sales');
+        return $user->hasRole('manager', 'warehouse', 'purchasing');
     }
 
     public function viewType(User $user, string $type): bool
     {
-        return in_array($type, ['purchase', 'sales'], true)
+        return in_array($type, ['purchase'], true)
             && ($user->hasRole('manager', 'warehouse') || $this->create($user, $type));
     }
 
@@ -27,8 +27,7 @@ class OrderPolicy
     {
         return match ($type) {
             'purchase' => $user->hasRole('purchasing'),
-            'sales' => $user->hasRole('sales'),
-            null => $user->hasRole('purchasing', 'sales'),
+            null => $user->hasRole('purchasing'),
             default => false,
         };
     }
@@ -38,28 +37,8 @@ class OrderPolicy
         return $this->create($user, $order->type);
     }
 
-    public function confirm(User $user, Order $order): bool
-    {
-        return $this->update($user, $order);
-    }
-
-    public function reducePurchaseQuantities(User $user, Order $order): bool
-    {
-        return $order->type === 'purchase' && $user->hasRole('purchasing');
-    }
-
     public function supplement(User $user, Order $order): bool
     {
-        return $this->reducePurchaseQuantities($user, $order);
-    }
-
-    public function void(User $user, Order $order): bool
-    {
-        return $this->update($user, $order);
-    }
-
-    public function close(User $user, Order $order): bool
-    {
-        return $user->hasRole('manager');
+        return $order->type === 'purchase' && $user->hasRole('purchasing');
     }
 }

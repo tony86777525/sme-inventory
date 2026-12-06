@@ -2,6 +2,12 @@
 
 namespace App\Services;
 
+use App\Models\InventoryDocument;
+use App\Models\ManufacturingOrder;
+use App\Models\MaterialDocument;
+use App\Models\Order;
+use App\Models\ReceiptAcceptance;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -10,13 +16,45 @@ final class DocumentValues
 {
     public const MAX_QUANTITY = '999999999999.999';
 
-    public static function number(string $type): string
+    public static function saveNewDocument(Order|InventoryDocument|ReceiptAcceptance|ManufacturingOrder|MaterialDocument $document, string $type): void
     {
         $prefix = match ($type) {
             'purchase' => 'PO',
-            'sales' => 'SO',
             'receipt' => 'GR',
-            'shipment' => 'SH',
+            'acceptance' => 'AC',
+            'manufacturing' => 'MO',
+            'issue' => 'MI',
+            'return' => 'MR',
+            default => null,
+        };
+
+        if ($prefix === null) {
+            $document->number = self::number($type);
+            $document->save();
+
+            return;
+        }
+
+        $time = now();
+        while (true) {
+            $document->number = $prefix.'-'.$time->format('YmdHis');
+            try {
+                $document->save();
+
+                return;
+            } catch (UniqueConstraintViolationException $exception) {
+                if (! $document->newQuery()->where('number', $document->number)->sharedLock()->first(['id'])) {
+                    throw $exception;
+                }
+
+                $time = $time->addSecond();
+            }
+        }
+    }
+
+    public static function number(string $type): string
+    {
+        $prefix = match ($type) {
             'opening' => 'OB',
             'adjustment' => 'AD',
             'reversal' => 'RV',

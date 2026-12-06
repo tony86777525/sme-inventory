@@ -18,9 +18,11 @@ class Warehouse extends Model
         return ['is_active' => 'boolean'];
     }
 
-    public static function defaultId(): int
+    public static function defaultId(): ?int
     {
-        return self::query()->where('code', self::DEFAULT_CODE)->soleValue('id');
+        return self::query()->where('is_active', true)
+            ->orderByRaw('case when code = ? then 0 else 1 end', [self::DEFAULT_CODE])
+            ->orderBy('id')->value('id');
     }
 
     public static function options(bool $activeOnly = true): array

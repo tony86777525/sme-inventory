@@ -11,15 +11,11 @@ use Illuminate\Support\Collection;
 
 class Order extends Model
 {
-    public const PAID_SUPPLEMENT = 'paid';
-
-    public const GIFT_SUPPLEMENT = 'gift';
-
     protected $fillable = [
-        'number', 'type', 'status', 'order_date', 'customer_id', 'supplier_id',
+        'number', 'type', 'status', 'order_date', 'supplier_id',
         'party_name', 'created_by', 'confirmed_at', 'confirmed_by',
         'closed_at', 'closed_by', 'close_reason', 'voided_at', 'voided_by', 'void_reason',
-        'supplement_of_id', 'supplement_kind',
+        'supplement_of_id',
     ];
 
     protected function casts(): array
@@ -30,11 +26,6 @@ class Order extends Model
             'closed_at' => 'datetime',
             'voided_at' => 'datetime',
         ];
-    }
-
-    public function customer(): BelongsTo
-    {
-        return $this->belongsTo(Customer::class);
     }
 
     public function supplier(): BelongsTo
@@ -65,6 +56,14 @@ class Order extends Model
     /** @return Collection<int, string> */
     public function confirmedReceiptQuantities(bool $lock = false): Collection
     {
+        if ($this->supplement_of_id !== null) {
+            return InventoryDocumentLine::query()
+                ->where('processing_status', 'pending')
+                ->whereHas('supplementOrderLine', fn (Builder $query) => $query->where('order_id', $this->id))
+                ->when($lock, fn (Builder $query) => $query->lockForUpdate())
+                ->pluck('quantity', 'supplement_order_line_id');
+        }
+
         $receipts = $this->inventoryDocuments()
             ->where('type', 'receipt')
             ->where('status', InventoryDocument::PENDING_POST)
@@ -73,7 +72,7 @@ class Order extends Model
             ->get(['id']);
         $lines = InventoryDocumentLine::query()
             ->whereIn('inventory_document_id', $receipts->modelKeys())
-            ->whereNotNull('order_line_id')
+            ->where('processing_status', 'pending')->where('receipt_kind', 'normal')
             ->orderBy('id')
             ->when($lock, fn (Builder $query) => $query->lockForUpdate())
             ->get(['order_line_id', 'quantity']);
@@ -82,6 +81,17 @@ class Order extends Model
             fn (string $total, InventoryDocumentLine $line): string => bcadd($total, $line->quantity, 3),
             '0.000',
         ));
+    }
+
+    public function scopeAwaitingAcceptance(Builder $query): Builder
+    {
+        $pending = fn ($line) => $line->where('processing_status', 'pending')
+            ->whereHas('document', fn ($doc) => $doc->where('status', InventoryDocument::PENDING_POST));
+
+        return $query->where('type', 'purchase')->whereIn('status', ['confirmed', 'fulfilled'])
+            ->where(fn ($q) => $q->whereHas('lines.receiptLines', fn ($line) => $pending($line)
+                ->whereNull('supplement_order_line_id')->whereIn('receipt_kind', ['normal', 'gift']))
+                ->orWhereHas('lines.supplementReceiptLine', $pending));
     }
 
     protected function totalAmount(): Attribute

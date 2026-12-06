@@ -22,7 +22,7 @@ class EditInventoryDocument extends EditRecord
         $sourceKey = InventoryDocumentResource::usesOrder($document->type) ? 'order_line_id' : 'product_id';
 
         $data['lines'] = $document->lines->map(fn (InventoryDocumentLine $line): array => $line->only(
-            [$sourceKey, 'quantity'],
+            $document->type === 'receipt' ? [$sourceKey, 'quantity', 'suggested_handling'] : [$sourceKey, 'quantity'],
         ))->all();
 
         return $data;
@@ -38,7 +38,7 @@ class EditInventoryDocument extends EditRecord
             $record->order,
             $data['reason'] ?? null,
             $record,
-            warehouseId: (int) $data['warehouse_id'],
+            warehouseId: isset($data['warehouse_id']) ? (int) $data['warehouse_id'] : null,
         ), $this->data['lines'] ?? []);
     }
 

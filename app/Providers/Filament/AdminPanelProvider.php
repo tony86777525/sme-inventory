@@ -27,8 +27,9 @@ class AdminPanelProvider extends PanelProvider
             ->id('admin')
             ->path('admin')
             ->login()
-            ->brandName('進銷存管理')
-            ->navigationGroups(['採購', '銷售', '庫存', '設定'])
+            ->databaseNotifications()
+            ->brandName('工廠 ERP')
+            ->navigationGroups(['生產', '領退料', '採購', '庫存', '設定'])
             ->colors([
                 'primary' => Color::Teal,
             ])

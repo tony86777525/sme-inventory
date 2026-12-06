@@ -26,7 +26,10 @@ class Product extends Model
                 return false;
             }
 
-            $this->stockBalances()->create(['warehouse_id' => Warehouse::defaultId(), 'quantity' => '0.000']);
+            $warehouseId = Warehouse::defaultId();
+            if ($warehouseId !== null) {
+                $this->stockBalances()->create(['warehouse_id' => $warehouseId, 'quantity' => '0.000']);
+            }
 
             return true;
         });
@@ -44,8 +47,11 @@ class Product extends Model
             if ($product->unit !== $this->unit && (
                 OrderLine::query()->where('product_id', $product->id)->sharedLock()->first(['id'])
                 || InventoryDocumentLine::query()->where('product_id', $product->id)->sharedLock()->first(['id'])
+                || ProductionRecipeLine::query()->where('product_id', $product->id)->sharedLock()->first(['id'])
+                || ManufacturingOrderLine::query()->where('product_id', $product->id)->sharedLock()->first(['id'])
+                || MaterialDocumentLine::query()->where('product_id', $product->id)->sharedLock()->first(['id'])
             )) {
-                throw ValidationException::withMessages(['unit' => '商品已有單據紀錄，請保留原庫存單位。']);
+                throw ValidationException::withMessages(['unit' => '子件已有單據紀錄，請保留原庫存單位。']);
             }
 
             return parent::performUpdate($query);

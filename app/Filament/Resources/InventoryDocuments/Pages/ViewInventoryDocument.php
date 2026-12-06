@@ -3,7 +3,6 @@
 namespace App\Filament\Resources\InventoryDocuments\Pages;
 
 use App\Filament\Resources\InventoryDocuments\InventoryDocumentResource;
-use App\Filament\Resources\ReceiptAcceptances\ReceiptAcceptanceResource;
 use App\Filament\Resources\WorkflowForm;
 use App\Models\InventoryDocument;
 use App\Services\InventoryWorkflow;
@@ -26,7 +25,7 @@ class ViewInventoryDocument extends ViewRecord
                 ->visible(fn (InventoryDocument $record): bool => $record->type === 'receipt' && $record->status === 'draft')
                 ->authorize(fn (InventoryDocument $record): bool => Gate::allows('confirmReceipt', $record))
                 ->requiresConfirmation()
-                ->modalDescription('確認後列入已收待驗量。採購單收齊並驗收後，各批才會入庫。')
+                ->modalDescription('確認後，採購可選擇本批明細驗收並指定入庫倉庫。')
                 ->action(function (Action $action, InventoryDocument $record): void {
                     WorkflowForm::run($action, '已確認收料單，等待採購驗收', fn () => app(InventoryWorkflow::class)->confirmReceipt(
                         auth()->user(), $record,
@@ -40,7 +39,7 @@ class ViewInventoryDocument extends ViewRecord
                 ->authorize(fn (InventoryDocument $record): bool => Gate::allows('void', $record))
                 ->schema([Textarea::make('reason')->label('作廢原因')->required()->maxLength(1000)])
                 ->action(function (Action $action, InventoryDocument $record, array $data): void {
-                    WorkflowForm::run($action, '已作廢草稿', fn () => app(InventoryWorkflow::class)->void(
+                    WorkflowForm::run($action, '已作廢單據', fn () => app(InventoryWorkflow::class)->void(
                         auth()->user(), $record, $data['reason'],
                     ));
                     $this->redirect(InventoryDocumentResource::getUrl('view', ['record' => $record]));
@@ -55,23 +54,10 @@ class ViewInventoryDocument extends ViewRecord
                     WorkflowForm::run($action, '已過帳', fn () => app(InventoryWorkflow::class)->post(auth()->user(), $record));
                     $this->redirect(InventoryDocumentResource::getUrl('view', ['record' => $record]));
                 }),
-            Action::make('viewAcceptance')
-                ->label('查看驗收單')
-                ->visible(function (InventoryDocument $record): bool {
-                    $acceptance = $record->acceptance ?? $record->legacyAcceptance;
-
-                    return $acceptance !== null && Gate::allows('view', $acceptance);
-                })
-                ->url(function (InventoryDocument $record): ?string {
-                    $acceptance = $record->acceptance ?? $record->legacyAcceptance;
-
-                    return $acceptance ? ReceiptAcceptanceResource::getUrl('view', ['record' => $acceptance]) : null;
-                }),
             Action::make('reverse')
                 ->label('沖銷原單')
                 ->color('danger')
-                ->visible(fn (InventoryDocument $record): bool => $record->status === 'posted' && $record->type !== 'reversal'
-                    && $record->receipt_acceptance_id === null)
+                ->visible(fn (InventoryDocument $record): bool => $record->status === 'posted' && ! in_array($record->type, ['reversal', 'receipt'], true))
                 ->authorize(fn (InventoryDocument $record): bool => Gate::allows('reverse', $record))
                 ->schema([Textarea::make('reason')->label('沖銷原因')->required()->maxLength(1000)])
                 ->action(function (Action $action, InventoryDocument $record, array $data): void {

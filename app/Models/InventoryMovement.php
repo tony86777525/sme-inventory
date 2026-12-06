@@ -11,7 +11,7 @@ class InventoryMovement extends Model
     public $timestamps = false;
 
     protected $fillable = [
-        'product_id', 'warehouse_id', 'inventory_document_line_id', 'quantity', 'posted_at', 'user_id', 'reversal_of_id',
+        'product_id', 'warehouse_id', 'inventory_document_line_id', 'receipt_acceptance_line_id', 'material_document_line_id', 'quantity', 'posted_at', 'user_id', 'reversal_of_id',
     ];
 
     protected function casts(): array
@@ -25,6 +25,16 @@ class InventoryMovement extends Model
     public function documentLine(): BelongsTo
     {
         return $this->belongsTo(InventoryDocumentLine::class, 'inventory_document_line_id');
+    }
+
+    public function acceptanceLine(): BelongsTo
+    {
+        return $this->belongsTo(ReceiptAcceptanceLine::class, 'receipt_acceptance_line_id');
+    }
+
+    public function materialLine(): BelongsTo
+    {
+        return $this->belongsTo(MaterialDocumentLine::class, 'material_document_line_id');
     }
 
     public function product(): BelongsTo

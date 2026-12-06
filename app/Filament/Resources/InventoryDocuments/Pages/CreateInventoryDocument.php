@@ -36,7 +36,7 @@ class CreateInventoryDocument extends CreateRecord
         $order = InventoryDocumentResource::findSourceOrder($this->data['type'] ?? null, $orderId, pendingOnly: true);
 
         if (! $order) {
-            Notification::make()->title('無法帶入來源訂單')->body('請選擇目前待履約的來源訂單。')->warning()->send();
+            Notification::make()->title('無法帶入來源訂單')->body('請選擇可用的來源訂單。')->warning()->send();
 
             return;
         }
@@ -56,7 +56,7 @@ class CreateInventoryDocument extends CreateRecord
             $data['lines'],
             InventoryDocumentResource::findSourceOrder($data['type'], $data['order_id'] ?? null),
             $data['reason'] ?? null,
-            warehouseId: (int) $data['warehouse_id'],
+            warehouseId: isset($data['warehouse_id']) ? (int) $data['warehouse_id'] : null,
         ), $this->data['lines'] ?? []);
     }
 

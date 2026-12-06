@@ -28,7 +28,7 @@ class ListOrders extends ListRecords
     {
         return [
             CreateAction::make()
-                ->label('建立訂單')
+                ->label('建立採購單')
                 ->url(fn (): string => OrderResource::getUrl('create', ['type' => $this->activeTab])),
         ];
     }

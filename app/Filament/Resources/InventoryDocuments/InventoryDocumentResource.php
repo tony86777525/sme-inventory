@@ -7,11 +7,14 @@ use App\Filament\Resources\InventoryDocuments\Pages\EditInventoryDocument;
 use App\Filament\Resources\InventoryDocuments\Pages\ListInventoryDocuments;
 use App\Filament\Resources\InventoryDocuments\Pages\ViewInventoryDocument;
 use App\Filament\Resources\Orders\OrderResource;
+use App\Filament\Resources\ReceiptAcceptances\ReceiptAcceptanceResource;
 use App\Filament\Resources\WorkflowForm;
 use App\Models\InventoryDocument;
 use App\Models\InventoryDocumentLine;
 use App\Models\Order;
 use App\Models\OrderLine;
+use App\Models\ReceiptAcceptance;
+use App\Models\ReceiptAcceptanceLine;
 use App\Models\Warehouse;
 use Filament\Actions\ViewAction;
 use Filament\Forms\Components\DatePicker;
@@ -49,7 +52,6 @@ class InventoryDocumentResource extends Resource
 
     public const TYPES = [
         'receipt' => '收料單',
-        'shipment' => '出貨單',
         'opening' => '期初開帳',
         'adjustment' => '庫存調整',
         'reversal' => '沖銷單',
@@ -104,23 +106,14 @@ class InventoryDocumentResource extends Resource
                 Select::make('warehouse_id')
                     ->label('倉別')
                     ->options(fn (): array => Warehouse::options())
-                    ->default(fn (): int => Warehouse::defaultId())
+                    ->default(fn (): ?int => Warehouse::defaultId())
+                    ->visible(fn (Get $get): bool => $get('type') !== 'receipt')
                     ->required(),
                 Select::make('order_id')
                     ->label('來源訂單')
                     ->searchable()
-                    ->getSearchResultsUsing(fn (string $search, Get $get, ?InventoryDocument $record): array => static::sourceOrders($get('type'), $record)
-                        ->where('status', 'confirmed')
-                        ->when($get('type') === 'receipt', fn (Builder $query) => $query
-                            ->whereHas('lines', fn (Builder $lines) => static::receivableLines($lines)))
-                        ->where(fn (Builder $query) => $query
-                            ->whereLike('number', "%{$search}%")
-                            ->orWhereLike('party_name', "%{$search}%"))
-                        ->latest('order_date')
-                        ->limit(30)
-                        ->get(['id', 'number', 'party_name'])
-                        ->mapWithKeys(fn (Order $order): array => [$order->id => "{$order->number} {$order->party_name}"])
-                        ->all())
+                    ->options(fn (Get $get, ?InventoryDocument $record): array => static::sourceOrderOptions($get('type'), $record))
+                    ->getSearchResultsUsing(fn (string $search, Get $get, ?InventoryDocument $record): array => static::sourceOrderOptions($get('type'), $record, $search))
                     ->getOptionLabelUsing(function ($value, Get $get, ?InventoryDocument $record): ?string {
                         $order = static::findSourceOrder($get('type'), $value, document: $record);
 
@@ -135,32 +128,36 @@ class InventoryDocumentResource extends Resource
                         $set('lines', $order ? static::remainingLines($order) : []);
                     }),
                 Textarea::make('reason')
-                    ->label(fn (Get $get): string => $get('type') === 'receipt' ? '退回超量備註' : '原因')
-                    ->visible(fn (Get $get): bool => in_array($get('type'), ['receipt', 'opening', 'adjustment'], true))
+                    ->label('原因')
+                    ->visible(fn (Get $get): bool => in_array($get('type'), ['opening', 'adjustment'], true))
                     ->required(fn (Get $get): bool => $get('type') === 'adjustment')
                     ->maxLength(1000)
                     ->columnSpanFull(),
             ]),
             Repeater::make('lines')
                 ->label('品項')
-                ->schema(fn (Get $get): array => [
+                ->schema(fn (Get $get): array => array_values(array_filter([
                     static::usesOrder($get('type'))
                         ? static::orderLineSelector()
                         : WorkflowForm::product(activeOnly: $get('type') !== 'adjustment')->required(),
+                    $get('type') === 'receipt' ? Select::make('suggested_handling')->label('收料類別')
+                        ->options(InventoryDocumentLine::RECEIPT_HANDLING_LABELS)
+                        ->default('normal')
+                        ->required() : null,
                     WorkflowForm::decimal('quantity', 0.001)
                         ->label('數量')
                         ->minValue(fn (Get $get): ?float => $get('../../type') === 'adjustment' ? null : 0.001)
                         ->required(),
-                ])
-                ->table([
+                ])))
+                ->table(fn (Get $get): array => array_values(array_filter([
                     TableColumn::make('品號與品名')->markAsRequired(),
+                    $get('type') === 'receipt' ? TableColumn::make('收料類別')->markAsRequired() : null,
                     TableColumn::make('數量')->markAsRequired()->width('10rem'),
-                ])
+                ])))
                 ->visible(fn (Get $get): bool => filled($get('type'))
                     && (! static::usesOrder($get('type')) || filled($get('order_id'))))
                 ->helperText(fn (Get $get): ?string => match ($get('type')) {
-                    'receipt' => '請留下本次實收的品項並填寫數量。採購單收齊後，由採購將各批一起驗收入庫。',
-                    'shipment' => '請留下本次處理的品項並填寫數量。您可以分批建立與過帳。',
+                    'receipt' => '一般收料不得超過剩餘應交量。超量部分請另外新增同品項明細，選擇「超量（預設贈品）」，最終處理方式由採購驗收時確認。',
                     'adjustment' => '增加庫存填正數，減少庫存填負數。',
                     default => null,
                 })
@@ -172,27 +169,30 @@ class InventoryDocumentResource extends Resource
         ]);
     }
 
+    private static function orderLineOptions(Get $get, ?InventoryDocument $record, string $search = ''): array
+    {
+        $order = static::findSourceOrder($get('../../type'), $get('../../order_id'), document: $record);
+        if ($order === null) {
+            return [];
+        }
+
+        $pending = $order->type === 'purchase' ? $order->confirmedReceiptQuantities() : collect();
+
+        return $order->lines()
+            ->when($search !== '', fn (Builder $query) => $query->where(fn (Builder $query) => $query
+                ->whereLike('product_sku', "%{$search}%")->orWhereLike('product_name', "%{$search}%")))
+            ->limit(30)->get()
+            ->mapWithKeys(fn (OrderLine $line): array => [$line->id => static::lineLabel($line, $pending->get($line->id))])->all();
+    }
+
     private static function orderLineSelector(): Select
     {
         return Select::make('order_line_id')
-            ->label('來源品項')
+            ->label('品號與品名')
             ->searchable()
-            ->getSearchResultsUsing(function (string $search, Get $get, ?InventoryDocument $record): array {
-                $order = static::findSourceOrder($get('../../type'), $get('../../order_id'), document: $record);
-
-                $pending = $order?->type === 'purchase' ? $order->confirmedReceiptQuantities() : collect();
-
-                return $order ? $order->lines()
-                    ->whereColumn('quantity', '>', 'processed_quantity')
-                    ->when($order->type === 'purchase', fn (Builder $query) => static::receivableLines($query))
-                    ->where(fn (Builder $query) => $query
-                        ->whereLike('product_sku', "%{$search}%")
-                        ->orWhereLike('product_name', "%{$search}%"))
-                    ->limit(30)
-                    ->get()
-                    ->mapWithKeys(fn (OrderLine $line): array => [$line->id => static::lineLabel($line, $pending->get($line->id))])
-                    ->all() : [];
-            })
+            ->preload()
+            ->options(fn (Get $get, ?InventoryDocument $record): array => static::orderLineOptions($get, $record))
+            ->getSearchResultsUsing(fn (string $search, Get $get, ?InventoryDocument $record): array => static::orderLineOptions($get, $record, $search))
             ->getOptionLabelUsing(function ($value, Get $get, ?InventoryDocument $record): ?string {
                 $order = static::findSourceOrder($get('../../type'), $get('../../order_id'), document: $record);
                 $line = $order?->lines()->find($value);
@@ -207,25 +207,27 @@ class InventoryDocumentResource extends Resource
     {
         $remaining = bcsub($line->remaining_quantity, $pending ?? '0', 3);
 
-        return "{$line->product_sku} {$line->product_name} · 尚可處理 {$remaining} {$line->unit}";
-    }
-
-    private static function receivableLines(Builder $lines): Builder
-    {
-        $pending = InventoryDocumentLine::query()->selectRaw('COALESCE(SUM(quantity), 0)')
-            ->whereColumn('inventory_document_lines.order_line_id', 'order_lines.id')
-            ->whereHas('document', fn (Builder $query) => $query->where('type', 'receipt')
-                ->where('status', InventoryDocument::PENDING_POST));
-
-        return $lines->whereRaw(
-            'order_lines.quantity > order_lines.processed_quantity + ('.$pending->toSql().')',
-            $pending->getBindings(),
-        );
+        return "{$line->product_sku} {$line->product_name} · 剩餘應交 {$remaining} {$line->unit}";
     }
 
     public static function usesOrder(mixed $type): bool
     {
-        return in_array($type, ['receipt', 'shipment'], true);
+        return $type === 'receipt';
+    }
+
+    private static function sourceOrderOptions(mixed $type, ?InventoryDocument $document, string $search = ''): array
+    {
+        return static::sourceOrders($type, $document)
+            ->where('status', 'confirmed')
+            ->when($search !== '', fn (Builder $query) => $query->where(fn (Builder $query) => $query
+                ->whereLike('number', "%{$search}%")
+                ->orWhereLike('party_name', "%{$search}%")))
+            ->latest('order_date')
+            ->latest('id')
+            ->limit(30)
+            ->get(['id', 'number', 'party_name'])
+            ->mapWithKeys(fn (Order $order): array => [$order->id => "{$order->number} {$order->party_name}"])
+            ->all();
     }
 
     private static function sourceOrders(mixed $type, ?InventoryDocument $document = null): Builder
@@ -242,11 +244,12 @@ class InventoryDocumentResource extends Resource
 
         if ($document) {
             $query->whereKey($document->order_id);
+        } else {
+            $query->where('status', 'confirmed');
         }
 
         return match ($type) {
-            'receipt' => $query->where('type', 'purchase'),
-            'shipment' => $query->where('type', 'sales'),
+            'receipt' => $query->where('type', 'purchase')->whereNull('supplement_of_id'),
             default => $query->whereRaw('1 = 0'),
         };
     }
@@ -272,6 +275,7 @@ class InventoryDocumentResource extends Resource
             ->map(fn (OrderLine $line): array => [
                 'order_line_id' => $line->getKey(),
                 'quantity' => bcsub($line->remaining_quantity, $pending->get($line->id, '0'), 3),
+                ...($order->type === 'purchase' ? ['suggested_handling' => 'normal'] : []),
             ])
             ->filter(fn (array $line): bool => bccomp($line['quantity'], '0', 3) > 0)
             ->values()->all();
@@ -315,7 +319,7 @@ class InventoryDocumentResource extends Resource
                     ->formatStateUsing(fn (string $state): string => self::STATUS_LABELS[$state])
                     ->color(fn (string $state): string => static::statusColor($state)),
                 TextEntry::make('document_date')->label('單據日期')->date('Y-m-d'),
-                TextEntry::make('warehouse.name')->label('倉別'),
+                TextEntry::make('warehouse.name')->label('倉別')->visible(fn (InventoryDocument $record): bool => $record->type !== 'receipt'),
                 TextEntry::make('order.number')->label('來源訂單')
                     ->visible(fn (InventoryDocument $record): bool => $record->order_id !== null)
                     ->url(fn (InventoryDocument $record): ?string => $record->order && Gate::allows('view', $record->order)
@@ -336,7 +340,7 @@ class InventoryDocumentResource extends Resource
                     ->url(fn (InventoryDocument $record): ?string => $record->reversal && Gate::allows('view', $record->reversal)
                         ? static::getUrl('view', ['record' => $record->reversal])
                         : null),
-                TextEntry::make('reason')->label(fn (InventoryDocument $record): string => $record->type === 'receipt' ? '退回超量備註' : '原因')
+                TextEntry::make('reason')->label('原因')
                     ->visible(fn (InventoryDocument $record): bool => filled($record->reason))
                     ->columnSpanFull(),
                 TextEntry::make('total_amount')->label('未稅合計')->suffix(' 元')
@@ -351,6 +355,26 @@ class InventoryDocumentResource extends Resource
                     TextEntry::make('product_name')->label('品名'),
                     TextEntry::make('unit')->label('單位'),
                     TextEntry::make('quantity')->label('數量'),
+                    TextEntry::make('suggested_handling')->label('收料類別')
+                        ->formatStateUsing(fn (?string $state): ?string => InventoryDocumentLine::RECEIPT_HANDLING_LABELS[$state] ?? null)
+                        ->visible($record->type === 'receipt'),
+                    TextEntry::make('processing_status')->label('明細狀態')
+                        ->formatStateUsing(fn (string $state): string => $state === 'processed' ? '已處理' : '待處理')
+                        ->visible($record->type === 'receipt' && in_array($record->status, [InventoryDocument::PENDING_POST, 'posted'], true)),
+                    TextEntry::make('supplementOrderLine.order.number')->label('補單')
+                        ->visible($record->type === 'receipt')
+                        ->url(fn (InventoryDocumentLine $record): ?string => $record->supplementOrderLine
+                            ? OrderResource::getUrl('view', ['record' => $record->supplementOrderLine->order_id]) : null),
+                    RepeatableEntry::make('acceptanceLines')->label('驗收紀錄')
+                        ->visible($record->type === 'receipt' && Gate::allows('viewAny', ReceiptAcceptance::class))
+                        ->schema([
+                            TextEntry::make('acceptance.number')->label('驗收單')
+                                ->url(fn (ReceiptAcceptanceLine $record): string => ReceiptAcceptanceResource::getUrl('view', ['record' => $record->receipt_acceptance_id])),
+                            TextEntry::make('handling')->label('處理方式')
+                                ->formatStateUsing(fn (string $state): string => ReceiptAcceptanceResource::HANDLING_LABELS[$state]),
+                            TextEntry::make('warehouse.name')->label('入庫倉庫'),
+                            TextEntry::make('acceptance.reversed_at')->label('沖銷時間')->dateTime('Y-m-d H:i'),
+                        ])->columns(4)->columnSpanFull(),
                     TextEntry::make('unit_price')->label('未稅單價')
                         ->visible(Gate::allows('viewPrices', $record) && $record->total_amount !== null),
                     TextEntry::make('amount')->label('未稅金額')->suffix(' 元')

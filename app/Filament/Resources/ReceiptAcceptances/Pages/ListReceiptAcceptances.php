@@ -3,7 +3,6 @@
 namespace App\Filament\Resources\ReceiptAcceptances\Pages;
 
 use App\Filament\Resources\ReceiptAcceptances\ReceiptAcceptanceResource;
-use App\Models\InventoryDocument;
 use App\Models\Order;
 use App\Models\ReceiptAcceptance;
 use Filament\Actions\Action;
@@ -40,9 +39,7 @@ class ListReceiptAcceptances extends ListRecords
     {
         Gate::authorize('create', ReceiptAcceptance::class);
 
-        return Order::query()->where('type', 'purchase')->where('status', 'confirmed')
-            ->whereHas('inventoryDocuments', fn (Builder $query) => $query->where('type', 'receipt')
-                ->where('status', InventoryDocument::PENDING_POST))
+        return Order::query()->awaitingAcceptance()
             ->when($orderId !== null, fn (Builder $query) => $query->whereKey($orderId))
             ->when($search !== '', fn (Builder $query) => $query->where(fn (Builder $query) => $query
                 ->whereLike('number', "%{$search}%")->orWhereLike('party_name', "%{$search}%")))

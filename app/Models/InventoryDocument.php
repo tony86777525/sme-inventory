@@ -14,7 +14,7 @@ class InventoryDocument extends Model
 
     protected $fillable = [
         'number', 'type', 'status', 'document_date', 'order_id', 'warehouse_id', 'reason',
-        'receipt_acceptance_id', 'created_by', 'posted_at', 'posted_by', 'reversed_at', 'reversed_by', 'reversal_of_id',
+        'created_by', 'posted_at', 'posted_by', 'reversed_at', 'reversed_by', 'reversal_of_id',
     ];
 
     protected function casts(): array
@@ -41,25 +41,18 @@ class InventoryDocument extends Model
         return $this->status === ($this->type === 'receipt' ? self::PENDING_POST : 'draft');
     }
 
-    public function canBeVoided(): bool
+    public function canBeVoided(bool $lock = false): bool
     {
         return $this->status === 'draft'
-            || ($this->type === 'receipt' && $this->status === self::PENDING_POST);
+            || ($this->type === 'receipt' && $this->status === self::PENDING_POST
+                && ! $this->lines()->where(fn ($query) => $query->where('processing_status', 'processed')
+                    ->orWhereNotNull('supplement_order_line_id'))
+                    ->when($lock, fn ($query) => $query->lockForUpdate())->first(['id']));
     }
 
     public function lines(): HasMany
     {
         return $this->hasMany(InventoryDocumentLine::class)->orderBy('id');
-    }
-
-    public function acceptance(): BelongsTo
-    {
-        return $this->belongsTo(ReceiptAcceptance::class, 'receipt_acceptance_id');
-    }
-
-    public function legacyAcceptance(): HasOne
-    {
-        return $this->hasOne(ReceiptAcceptance::class, 'receipt_id');
     }
 
     public function reversal(): HasOne
