@@ -52,7 +52,7 @@ class MaterialDocumentResource extends Resource
 
     public const TYPES = ['issue' => '領料單', 'return' => '退料單'];
 
-    public const STATUS_LABELS = ['draft' => '草稿', 'submitted' => '待確認', 'posted' => '已完成', 'returned' => '已退回修改', 'void' => '已取消'];
+    public const STATUS_LABELS = ['draft' => '草稿', 'submitted' => '待確認', 'posted' => '已完成', 'returned' => '已退回修改', 'void' => '已取消', 'reversed' => '已沖銷'];
 
     public static function getEloquentQuery(): Builder
     {
@@ -184,7 +184,7 @@ class MaterialDocumentResource extends Resource
             TextColumn::make('creator.name')->label('申請人'),
             TextColumn::make('status')->label('狀態')->badge()->formatStateUsing(fn (string $state): string => self::STATUS_LABELS[$state])
                 ->color(fn (string $state): string => match ($state) {
-                    'posted' => 'success', 'returned' => 'warning', default => 'gray'
+                    'posted' => 'success', 'returned' => 'warning', 'reversed' => 'danger', default => 'gray'
                 }),
         ])->defaultSort('id', 'desc')->filters([
             SelectFilter::make('type')->label('類型')->options(self::TYPES),
@@ -208,6 +208,9 @@ class MaterialDocumentResource extends Resource
                 TextEntry::make('reason')->label('備註')->visible(fn (MaterialDocument $record): bool => filled($record->reason)),
                 TextEntry::make('returned_reason')->label('退回修改原因')->visible(fn (MaterialDocument $record): bool => filled($record->returned_reason)),
                 TextEntry::make('posted_at')->label('倉管確認時間')->dateTime('Y-m-d H:i')->visible(fn (MaterialDocument $record): bool => $record->posted_at !== null),
+                TextEntry::make('reversed_at')->label('沖銷時間')->dateTime('Y-m-d H:i')->visible(fn (MaterialDocument $record): bool => $record->reversed_at !== null),
+                TextEntry::make('reversedBy.name')->label('沖銷人員')->visible(fn (MaterialDocument $record): bool => $record->reversed_at !== null),
+                TextEntry::make('reversal_reason')->label('沖銷原因')->visible(fn (MaterialDocument $record): bool => $record->reversed_at !== null),
             ]),
             RepeatableEntry::make('lines')->label('明細')
                 ->table([EntryColumn::make('品號'), EntryColumn::make('品名'), EntryColumn::make('數量'), EntryColumn::make('單位'), EntryColumn::make('倉庫')])

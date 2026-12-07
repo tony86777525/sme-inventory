@@ -300,22 +300,7 @@ final class ManufacturingWorkflow
             }
             $lines = $record->lines()->lockForUpdate()->get();
             $this->validateMaterialState($actor, $record, $source, $order, $lines);
-            foreach ($lines->groupBy('warehouse_id')->sortKeys() as $warehouseId => $group) {
-                $totals = $group->groupBy('product_id')->sortKeys()->map(fn (Collection $entries): string => $entries->reduce(fn (string $sum, MaterialDocumentLine $line): string => bcadd($sum, $line->quantity, 3), '0.000'));
-                StockBalance::query()->insertOrIgnore($totals->keys()->map(fn ($productId): array => ['product_id' => $productId, 'warehouse_id' => $warehouseId, 'quantity' => '0.000'])->all());
-                $balances = StockBalance::query()->where('warehouse_id', $warehouseId)->whereIn('product_id', $totals->keys())->orderBy('product_id')->lockForUpdate()->get()->keyBy('product_id');
-                foreach ($totals as $productId => $quantity) {
-                    $balance = $balances->get($productId);
-                    $next = $record->type === 'issue' ? bcsub($balance->quantity, $quantity, 3) : bcadd($balance->quantity, $quantity, 3);
-                    if (bccomp($next, '0', 3) < 0) {
-                        DocumentValues::fail('lines', '庫存不足，整張領料單尚未發料。');
-                    }
-                    if (bccomp($next, DocumentValues::MAX_QUANTITY, 3) > 0) {
-                        DocumentValues::fail('lines', '庫存數量超出可儲存範圍。');
-                    }
-                    $balance->update(['quantity' => $next]);
-                }
-            }
+            $this->applyMaterialBalances($lines, $record->type === 'issue');
             $time = now();
             foreach ($lines as $line) {
                 InventoryMovement::create([
@@ -330,6 +315,73 @@ final class ManufacturingWorkflow
 
             return $record->setRelation('lines', $lines);
         }, 5);
+    }
+
+    public function reverseMaterialDocument(User $actor, MaterialDocument $document, string $reason): MaterialDocument
+    {
+        $reason = DocumentValues::reason($reason);
+
+        return DB::transaction(function () use ($actor, $document, $reason): MaterialDocument {
+            [$record] = $this->lockMaterial($document);
+            Gate::forUser($actor)->authorize('reverse', $record);
+            if ($record->status === 'reversed') {
+                return $record->load('lines');
+            }
+            if ($record->status !== 'posted') {
+                DocumentValues::fail('document', '只有已完成的領料單或退料單可以沖銷。');
+            }
+            if ($record->type === 'issue' && $record->returns()->where('status', 'posted')->lockForUpdate()->first(['id'])) {
+                DocumentValues::fail('document', '此領料單已有有效退料，請先沖銷相關退料單。');
+            }
+            $lines = $record->lines()->orderBy('id')->lockForUpdate()->get();
+            $originals = InventoryMovement::query()->whereIn('material_document_line_id', $lines->modelKeys())
+                ->orderBy('id')->lockForUpdate()->get()->keyBy('material_document_line_id');
+            if ($lines->isEmpty() || $originals->count() !== $lines->count()) {
+                DocumentValues::fail('document', '原庫存異動不完整，無法沖銷。');
+            }
+            foreach ($lines as $line) {
+                $movement = $originals->get($line->id);
+                $expected = $record->type === 'issue' ? bcsub('0', $line->quantity, 3) : $line->quantity;
+                if ($movement === null || $movement->reversal_of_id !== null
+                    || $movement->warehouse_id !== $line->warehouse_id || $movement->product_id !== $line->product_id
+                    || bccomp($movement->quantity, $expected, 3) !== 0) {
+                    DocumentValues::fail('document', '原庫存異動與單據不符，無法沖銷。');
+                }
+            }
+            $this->applyMaterialBalances($lines, $record->type === 'return');
+            $time = now();
+            foreach ($originals as $movement) {
+                InventoryMovement::create([
+                    'product_id' => $movement->product_id, 'warehouse_id' => $movement->warehouse_id,
+                    'reversal_of_id' => $movement->id, 'quantity' => bcsub('0', $movement->quantity, 3),
+                    'posted_at' => $time, 'user_id' => $actor->id,
+                ]);
+            }
+            $record->update(['status' => 'reversed', 'reversed_at' => $time, 'reversed_by' => $actor->id, 'reversal_reason' => $reason]);
+            AuditLog::record($actor, 'material.reversed', $record, ['number' => $record->number, 'type' => $record->type, 'reason' => $reason]);
+
+            return $record->setRelation('lines', $lines);
+        }, 5);
+    }
+
+    private function applyMaterialBalances(Collection $lines, bool $outbound): void
+    {
+        foreach ($lines->groupBy('warehouse_id')->sortKeys() as $warehouseId => $group) {
+            $totals = $group->groupBy('product_id')->sortKeys()->map(fn (Collection $entries): string => $entries->reduce(fn (string $sum, MaterialDocumentLine $line): string => bcadd($sum, $line->quantity, 3), '0.000'));
+            StockBalance::query()->insertOrIgnore($totals->keys()->map(fn ($productId): array => ['product_id' => $productId, 'warehouse_id' => $warehouseId, 'quantity' => '0.000'])->all());
+            $balances = StockBalance::query()->where('warehouse_id', $warehouseId)->whereIn('product_id', $totals->keys())->orderBy('product_id')->lockForUpdate()->get()->keyBy('product_id');
+            foreach ($totals as $productId => $quantity) {
+                $balance = $balances->get($productId);
+                $next = $outbound ? bcsub($balance->quantity, $quantity, 3) : bcadd($balance->quantity, $quantity, 3);
+                if (bccomp($next, '0', 3) < 0) {
+                    DocumentValues::fail('lines', '庫存不足，整張作業未異動庫存。');
+                }
+                if (bccomp($next, DocumentValues::MAX_QUANTITY, 3) > 0) {
+                    DocumentValues::fail('lines', '庫存數量超出可儲存範圍。');
+                }
+                $balance->update(['quantity' => $next]);
+            }
+        }
     }
 
     public function voidMaterialDocument(User $actor, MaterialDocument $document, string $reason): MaterialDocument

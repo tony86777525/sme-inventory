@@ -83,6 +83,94 @@ class MySqlManufacturingContentionTest extends TestCase
         $this->assertSame(1, MaterialDocument::where('type', 'return')->where('status', 'submitted')->count());
     }
 
+    public function test_concurrent_reversal_of_one_issue_creates_one_compensating_movement(): void
+    {
+        $this->prepareDatabase();
+        [$issuer, $warehouse, $part, $store] = $this->fixture();
+        $manager = $this->actor('manager');
+        $workflow = app(ManufacturingWorkflow::class);
+        $issue = $this->issue($issuer, $part, $store, '7');
+        $workflow->confirmMaterialDocument($warehouse, $issue);
+        $jobs = array_map(fn (): Closure => fn (): string => app(ManufacturingWorkflow::class)->reverseMaterialDocument(
+            User::findOrFail($manager->id), MaterialDocument::findOrFail($issue->id), '並行重試沖銷',
+        )->status, [1, 2]);
+        $results = $this->runConcurrently($jobs, $issue);
+        $this->assertSame(['reversed', 'reversed'], $results, implode(' / ', $results));
+        $this->assertSame('10.000', $this->stock($part, $store));
+        $this->assertSame(1, InventoryMovement::whereNotNull('reversal_of_id')->count());
+        $this->assertDatabaseCount('inventory_movements', 3);
+    }
+
+    public function test_issue_reversal_and_return_confirmation_serialize_on_the_original_issue(): void
+    {
+        $this->prepareDatabase();
+        [$issuer, $warehouse, $part, $store] = $this->fixture();
+        $manager = $this->actor('manager');
+        $workflow = app(ManufacturingWorkflow::class);
+        $issue = $this->issue($issuer, $part, $store, '10');
+        $workflow->confirmMaterialDocument($warehouse, $issue);
+        $return = $workflow->saveMaterialDocument($issuer, 'return', self::DATE, [[
+            'issue_line_id' => $issue->lines()->sole()->id, 'quantity' => '4',
+        ]], returnOf: $issue);
+        $workflow->submitMaterialDocument($issuer, $return);
+        $jobs = [
+            fn (): string => app(ManufacturingWorkflow::class)->reverseMaterialDocument(
+                User::findOrFail($manager->id), MaterialDocument::findOrFail($issue->id), '原領料更正',
+            )->status,
+            fn (): string => app(ManufacturingWorkflow::class)->confirmMaterialDocument(
+                User::findOrFail($warehouse->id), MaterialDocument::findOrFail($return->id),
+            )->status,
+        ];
+        $results = $this->runConcurrently($jobs, $issue);
+        $this->assertCount(1, array_filter($results, fn (string $result): bool => in_array($result, ['posted', 'reversed'], true)), implode(' / ', $results));
+        $this->assertCount(1, array_filter($results, fn (string $result): bool => str_starts_with($result, 'validation:')), implode(' / ', $results));
+        if ($issue->fresh()->status === 'reversed') {
+            $this->assertSame('submitted', $return->fresh()->status);
+            $this->assertSame('10.000', $this->stock($part, $store));
+        } else {
+            $this->assertSame('posted', $issue->fresh()->status);
+            $this->assertSame('posted', $return->fresh()->status);
+            $this->assertSame('4.000', $this->stock($part, $store));
+        }
+        $this->assertDatabaseCount('inventory_movements', 3);
+    }
+
+    public function test_return_reversal_and_another_return_never_exceed_the_issue_cap(): void
+    {
+        $this->prepareDatabase();
+        [$issuer, $warehouse, $part, $store] = $this->fixture();
+        $manager = $this->actor('manager');
+        $workflow = app(ManufacturingWorkflow::class);
+        $issue = $this->issue($issuer, $part, $store, '10');
+        $workflow->confirmMaterialDocument($warehouse, $issue);
+        $returns = [];
+        foreach (range(1, 2) as $index) {
+            $return = $workflow->saveMaterialDocument($issuer, 'return', self::DATE, [[
+                'issue_line_id' => $issue->lines()->sole()->id, 'quantity' => '7',
+            ]], returnOf: $issue);
+            $returns[] = $workflow->submitMaterialDocument($issuer, $return);
+        }
+        [$first, $second] = $returns;
+        $workflow->confirmMaterialDocument($warehouse, $first);
+        $jobs = [
+            fn (): string => app(ManufacturingWorkflow::class)->reverseMaterialDocument(
+                User::findOrFail($manager->id), MaterialDocument::findOrFail($first->id), '重新登錄退料',
+            )->status,
+            fn (): string => app(ManufacturingWorkflow::class)->confirmMaterialDocument(
+                User::findOrFail($warehouse->id), MaterialDocument::findOrFail($second->id),
+            )->status,
+        ];
+        $results = $this->runConcurrently($jobs, $issue);
+        $this->assertSame('reversed', $results[0], implode(' / ', $results));
+        $this->assertTrue($results[1] === 'posted' || str_starts_with($results[1], 'validation:'), implode(' / ', $results));
+        $this->assertSame('reversed', $first->fresh()->status);
+        $this->assertSame('posted', $issue->fresh()->status);
+        $expectedStock = $second->fresh()->status === 'posted' ? '7.000' : '0.000';
+        $this->assertSame($expectedStock, $this->stock($part, $store));
+        $this->assertSame($expectedStock === '7.000' ? '3.000' : '10.000', $issue->fresh()->returnableLines()[0]['quantity']);
+        $this->assertSame(1, InventoryMovement::whereNotNull('reversal_of_id')->count());
+    }
+
     private function prepareDatabase(): void
     {
         if (config('database.default') !== 'mysql') {

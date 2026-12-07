@@ -44,6 +44,11 @@ class MaterialDocumentPolicy
         return $user->hasRole('warehouse') && $document->status === 'submitted';
     }
 
+    public function reverse(User $user, MaterialDocument $document): bool
+    {
+        return $user->hasRole('manager');
+    }
+
     public function confirm(User $user, MaterialDocument $document): bool
     {
         return $this->returnForCorrection($user, $document);

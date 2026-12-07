@@ -9,6 +9,7 @@ use App\Filament\Resources\ReceiptAcceptances\ReceiptAcceptanceResource;
 use App\Models\InventoryDocument;
 use App\Models\InventoryDocumentLine;
 use App\Models\InventoryMovement;
+use App\Models\MaterialDocument;
 use App\Models\MaterialDocumentLine;
 use App\Models\ReceiptAcceptanceLine;
 use App\Models\StockBalance;
@@ -101,7 +102,7 @@ class InventoryReports extends Page implements HasTable
                 'receipt' => ReceiptAcceptanceLine::query()->posting()->with(['acceptance.order', 'receiptLine.document', 'warehouse']),
                 'movements' => InventoryMovement::query()->with([
                     'acceptanceLine.acceptance', 'acceptanceLine.receiptLine', 'documentLine.document', 'materialLine.document',
-                    'original.documentLine.document', 'reversal.documentLine.document', 'user', 'warehouse', 'product',
+                    'original.materialLine.document', 'original.documentLine.document', 'reversal.documentLine.document', 'user', 'warehouse', 'product',
                 ]),
                 'issue', 'return' => MaterialDocumentLine::query()->with(['document.manufacturingOrder', 'document.creator', 'warehouse'])
                     ->whereHas('document', fn (Builder $query) => $query->where('type', $this->report)->where('status', 'posted')),
@@ -188,15 +189,22 @@ class InventoryReports extends Page implements HasTable
                 TextColumn::make('unit')->label('單位')->state(fn (InventoryMovement $record): ?string => self::movementLine($record)?->unit),
                 TextColumn::make('warehouse.name')->label('倉別'),
                 TextColumn::make('document_number')->label('異動單號')
-                    ->state(fn (InventoryMovement $record): ?string => $record->materialLine?->document?->number
+                    ->state(fn (InventoryMovement $record): ?string => self::movementMaterialDocument($record)?->number
                         ?? $record->documentLine?->document?->number ?? $record->acceptanceLine?->acceptance?->number)
-                    ->url(fn (InventoryMovement $record): ?string => $record->materialLine
-                        ? MaterialDocumentResource::getUrl('view', ['record' => $record->materialLine->document])
+                    ->url(fn (InventoryMovement $record): ?string => self::movementMaterialDocument($record)
+                        ? MaterialDocumentResource::getUrl('view', ['record' => self::movementMaterialDocument($record)])
                         : ($record->documentLine ? InventoryDocumentResource::getUrl('view', ['record' => $record->documentLine->document]) : null)),
+                TextColumn::make('movement_type')->label('異動類型')
+                    ->state(fn (InventoryMovement $record): string => self::movementType($record)),
+                TextColumn::make('movement_status')->label('異動狀態')->badge()
+                    ->state(fn (InventoryMovement $record): string => self::movementStatus($record)),
                 TextColumn::make('related_document')->label('原單／沖銷單')
-                    ->state(fn (InventoryMovement $record): ?string => ($record->original ?? $record->reversal)?->documentLine?->document?->number)
+                    ->state(fn (InventoryMovement $record): ?string => self::relatedMovementNumber($record))
                     ->url(function (InventoryMovement $record): ?string {
                         $related = $record->original ?? $record->reversal;
+                        if ($related && self::movementMaterialDocument($record)) {
+                            return MaterialDocumentResource::getUrl('view', ['record' => self::movementMaterialDocument($record)]);
+                        }
 
                         return $related?->documentLine ? InventoryDocumentResource::getUrl('view', ['record' => $related->documentLine->document]) : null;
                     }),
@@ -223,7 +231,44 @@ class InventoryReports extends Page implements HasTable
 
     private static function movementLine(InventoryMovement $movement): ?Model
     {
-        return $movement->materialLine ?? $movement->documentLine ?? $movement->acceptanceLine?->receiptLine;
+        return $movement->materialLine ?? $movement->original?->materialLine ?? $movement->documentLine ?? $movement->acceptanceLine?->receiptLine;
+    }
+
+    private static function movementMaterialDocument(InventoryMovement $movement): ?MaterialDocument
+    {
+        return $movement->materialLine?->document ?? $movement->original?->materialLine?->document;
+    }
+
+    private static function movementType(InventoryMovement $movement): string
+    {
+        $material = self::movementMaterialDocument($movement);
+        if ($material) {
+            return ($movement->reversal_of_id !== null ? '沖銷' : '').MaterialDocumentResource::TYPES[$material->type];
+        }
+        if ($movement->acceptanceLine) {
+            return $movement->reversal_of_id !== null ? '沖銷驗收入庫' : '驗收入庫';
+        }
+
+        return InventoryDocumentResource::TYPES[$movement->documentLine?->document?->type] ?? '庫存異動';
+    }
+
+    private static function movementStatus(InventoryMovement $movement): string
+    {
+        if ($movement->reversal_of_id !== null) {
+            return '沖銷異動';
+        }
+
+        return $movement->reversal ? '已沖銷原異動' : '有效異動';
+    }
+
+    private static function relatedMovementNumber(InventoryMovement $movement): ?string
+    {
+        $related = $movement->original ?? $movement->reversal;
+        if ($related && self::movementMaterialDocument($movement)) {
+            return self::movementMaterialDocument($movement)->number;
+        }
+
+        return $related?->documentLine?->document?->number;
     }
 
     private function filters(): array
@@ -302,14 +347,15 @@ class InventoryReports extends Page implements HasTable
                     $row->quantity, ReportCsv::text($row->unit), self::pendingKind($row->receipt_kind), ReportCsv::text($row->supplementOrderLine?->order?->number),
                 ]),
             'receipt' => $this->exportReceipts($rows),
-            'movements' => ReportCsv::download('movements.csv', ['過帳時間', '品號', '子件', '增減量', '單位', '倉別', '異動單號', '原單／沖銷單', '驗收單號', '過帳人員'], $rows,
+            'movements' => ReportCsv::download('movements.csv', ['過帳時間', '品號', '子件', '增減量', '單位', '倉別', '異動單號', '原單／沖銷單', '驗收單號', '過帳人員', '異動類型', '異動狀態'], $rows,
                 fn (InventoryMovement $row): array => [
                     $row->posted_at->format('Y-m-d H:i'), ReportCsv::text(self::movementLine($row)?->product_sku),
                     ReportCsv::text(self::movementLine($row)?->product_name), $row->quantity, ReportCsv::text(self::movementLine($row)?->unit),
                     ReportCsv::text($row->warehouse->name),
-                    ReportCsv::text($row->materialLine?->document?->number ?? $row->documentLine?->document?->number ?? $row->acceptanceLine?->acceptance?->number),
-                    ReportCsv::text(($row->original ?? $row->reversal)?->documentLine?->document?->number),
+                    ReportCsv::text(self::movementMaterialDocument($row)?->number ?? $row->documentLine?->document?->number ?? $row->acceptanceLine?->acceptance?->number),
+                    ReportCsv::text(self::relatedMovementNumber($row)),
                     ReportCsv::text($row->acceptanceLine?->acceptance->number), ReportCsv::text($row->user->name),
+                    self::movementType($row), self::movementStatus($row),
                 ]),
             default => $this->exportDocumentLines($rows),
         };

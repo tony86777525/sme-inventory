@@ -67,6 +67,7 @@ class OperationLogs extends Page implements HasTable
                         'material.submitted' => '送出領退料申請',
                         'material.returned' => '領退料退回修改',
                         'material.posted' => '確認領退料',
+                        'material.reversed' => '沖銷領退料',
                         'material.voided' => '取消領退料申請',
                         'user.created' => '新增帳號',
                         'user.roles_changed' => '調整角色',
